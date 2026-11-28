@@ -242,3 +242,131 @@ agent's typing too (muted in all frames now); a dialog's server call is sent whi
 before it runs (checked from that step); a flow ending with a form submit could be cut off by the
 next run (it waits for the page change now); cleanup now deletes only records of runs that
 completed. Every tool also takes `workspace` (routines run in their own folder).
+
+# Part 4 (2026-11-28): tests that survive UI changes, run anywhere, as anyone
+
+The three things that make UI tests get abandoned or under-used: a small page change breaks them,
+they only run against the site they were recorded on, and they only test what one signed-in user
+sees.
+
+## Design
+
+1. **Self-healing steps** (`src/runner/heal.mjs`). The resolver already tried saved selectors, then
+   a keyword scan of the step description, and silently "auto-committed" by path index (wrong for
+   branching flows). Now, after the saved selectors (the first waits for the page, the rest wait
+   at most 0.8 s), the element is looked for by its *fingerprint*: role, visible text, label, name
+   attribute, placeholder, input type, test id, nearby heading. Every visible candidate of the right
+   kind (a fill only considers text fields, a check only boxes) is scored; the best is used only
+   when it scores >= 4 and leads the next by >= 1.5. The step passes as `healed`, and a suggestion
+   (old → new target, confidence, what matched) is kept per flow node in
+   `automation/heals/heals.json`, counted up when seen again. Accept writes the new selectorSet into
+   the node (old one in `selectorHistory`, spec recompiled); reject records the match as wrong:
+   the resolver skips it next time and the step fails. Modes: suggest (default) / auto / off.
+   The recorder now also saves `role` and `id` in `domContext`.
+2. **Edit flows** (`src/flow/edit.mjs`, `automation_flow_edit`): insert after/before (on a decision's
+   yes/no branch), update (label, value, target, url, key, ...; a label made from the step follows
+   the new value), move (delete + insert; not decisions or nodes with branches), delete (a decision
+   keeps one branch, the other branch's nodes are dropped). Hand-typed targets are kept as
+   `selectorSet.target` (the resolver's first layer, compiled to getByLabel/getByRole/...), plus what
+   the healer needs. Record again from a node: `branchOf { flow, node, replace: true }` replays up to
+   the node, cuts the steps after it, and records the rest.
+3. **Environments and roles** (`src/env/`): see README. One sign-in flow serves every role: setting a
+   role's sign-in flow rewrites its email field to `var:role.email` and its password to
+   `{{secret:role.password}}` (the recorded password is copied to `<role>.password` for the role
+   whose email was recorded). Passwords are never passed through tools.
+
+## Status of part 4 (2026-11-28)
+
+Done, version 0.5.0 (34 tools). Tests: `test/part5.test.mjs` (7 unit) and `test/e2e_studio.test.mjs`
+(8 steps, real headless Chrome): the same flow on a second "staging" site; a redesigned form (new
+ids, labels, layout) heals 4 fields and passes, healing off fails, accepting makes the next strict
+run pass, a rejected match makes the step fail; insert/move/update/delete steps and re-record from
+a node; one sign-in flow for admin and staff, saved sign-ins, guest, an expired sign-in renewed;
+access check matrix and an access-control issue. Full suite 132/132 before the app work.
+
+Found and fixed on the way: a password typed by the agent through `automation_step` was saved in
+flow.json in plain text (only user-typed passwords were detected); now password fields are always
+secrets.
+
+Not done: records created on an environment are not tracked per environment for cleanup; the
+Playwright export still uses the recorded URLs (no BASE_URL); roles in the export.
+
+# Part 5 (2026-11-28): more than "the steps work"
+
+Items 6-11 of the list after 0.4.0 (4 and 5, environments and roles, were in part 4).
+
+## Design
+
+- One checker per run (`src/runner/checks.mjs`) hooked after each passed step and at the end of a
+  passing run, so the three page checks share the "this step opened a page" moment:
+  - screenshots: a stable viewport shot (network idle, no caret/animations, focus blurred) with boxes
+    painted over the run's generated values, date/time/long-number text and `visualMask` selectors,
+    compared with pixelmatch (default limit 0.5% of pixels). Baselines are per environment and device.
+    A change is not a failed step: it is a visual-change issue to approve or fix.
+  - accessibility: axe once per page pattern per run; serious/critical by default; issues are kept per
+    page and rule across flows (pseudo flow "accessibility"), closed when a later audit no longer finds
+    the rule after a developer marked it fixed.
+  - speed: the navigation entry and LCP of each new document; budgets (default < flow < page < step)
+    and a regression rule (over 2x the median of the last 10 passing runs and 1 s more). Step time
+    limits only when set (a step's time includes waits).
+- Email: a minimal SMTP server (EHLO/MAIL/RCPT/DATA, no auth/TLS) saving parsed messages (multipart,
+  quoted-printable, base64, encoded words) as JSON; Mailpit and MailHog read through their HTTP APIs.
+  The step's address is the email typed earlier in the same run, so fresh data keeps working. The
+  recorder counts the email step as an action, so the page its link opens is that step's result.
+- API tests: the recorder's request listener (it already kept POST/PUT/PATCH/DELETE after an action)
+  also keeps the body, content type, answer shape and id-like values, and JSON GETs as `apiCalls`.
+  Suites replace recorded test values with new ones (the flow's data rules) and recorded ids with
+  earlier answers' ids.
+- Devices via CDP Emulation on the existing page (Opscode's Browser tab shows the phone layout during
+  the run); other engines via Playwright only when their builds are installed.
+
+## Status of part 5 (2026-11-28)
+
+Done, version 0.6.0 (39 tools). Tests: `test/part6.test.mjs` (6 unit: shapes, suites, MIME, codes,
+links, budgets, devices, email steps, passwords in request bodies) and `test/e2e_qa.test.mjs` (real
+Chrome): baselines then the same look with a changing time masked, a banner found and approved;
+image without alt found and closed after the fix; a page over its limit; a phone run with an Android
+user agent and its own baselines, the desktop put back; Firefox not installed gives the install
+command; a sign-up flow with an emailed code and confirm link replayed with a new address; API tests
+from the notes page (POST then GET with the new id), a renamed field found as an api-contract issue.
+
+Found on the way: a GET answering HTML to the page's fetch (fixture) and the email link's page being
+recorded as the previous click's result (fixed: email is a page action).
+
+Not done: Firefox/WebKit runs are untested here (not installed; installing needs the user's yes);
+the Playwright export has no screenshot, accessibility or email steps (email values come from
+VAR_<NAME>); records created by API tests are not tracked for cleanup.
+
+# Part 6 (2026-11-28): a scraper in the same agent
+
+The user wants the agent to collect data from pages as well as test them, with the data kept and a
+history, and testing of the data too.
+
+## Design
+
+- Scrapers are saved specs (items selector, fields with types, pagination, detail pages, key, checks)
+  run in the same browser session machinery as flows, so environments, roles and devices apply, a
+  scraper can start after a flow (sign in, search) and a flow can scrape at a step.
+- Extraction runs in the page (one evaluate per page); values are typed in Node (prices like
+  "₹1,00,000.50", dates as calendar days, urls absolute).
+- Detection proposes tables (header → field names) and groups of ≥ 3 alike siblings with likely fields
+  (title, link, image, price, other classed texts) and a next link; the agent names the fields.
+- Storage: each run with rows, pages, skipped (robots), errors, checks and a diff against the previous
+  run by the key field; history.json; at most 50 runs per scraper.
+- Testing the data: failed checks are data-quality issues on a pseudo flow "Scraper <name>", closed by
+  a later passing run after "fixed", like other findings.
+- Politeness: robots.txt (longest match, allow wins ties, crawl-delay), 1 s between pages, 5 pages and
+  20 detail pages by default; the prompt says when not to scrape.
+
+## Status of part 6 (2026-11-28)
+
+Done, version 0.7.0 (43 tools). Tests: `test/part7.test.mjs` (5 unit) and `test/e2e_scrape.test.mjs`
+(real Chrome): detect the product cards (fields, samples, next) and the price table; 12 products over
+3 pages with detail pages (stock); the next run finds 1 new, 1 gone, 1 price change; history, diff,
+filtered rows; missing prices fail a check (issue) and close after the fix; CSV export (and no export
+outside the workspace); a robots-disallowed page skipped; a scraper after a search flow and a scrape
+step inside that flow.
+
+Not done: no scheduling button for scrapers in the app (ask the agent for a routine); no proxy or
+login-wall handling (on purpose).
+

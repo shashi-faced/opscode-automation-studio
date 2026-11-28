@@ -1,19 +1,37 @@
 // A tiny multi-page "module" used to test recording and replay end to end:
 // login -> dashboard -> new order form (text, select, checkbox) -> orders list.
 import http from 'node:http';
+import net from 'node:net';
 
-const page = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>
+const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head>
 <body><header><nav><a href="/dashboard">Dashboard</a> <a href="/orders">Orders</a> <a href="/customers">Customers</a> <a href="/notes">Notes</a></nav></header><main><h1>${title}</h1>${body}</main></body></html>`;
 
 export function startFixtureSite(port = 0) {
   const orders = [];
   const customers = [];
-  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false };
+  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false };
+  // ui.banner: a big banner on the dashboard (screenshot tests); mail.port: SMTP server sign-up mail goes to
+  const mail = { port: 0, sent: [] };
+  // a product catalogue to scrape: 12 products, 4 per page, each with a detail page
+  const products = Array.from({ length: 12 }, (_, i) => ({ id: 201 + i, name: ['Desk Lamp', 'Office Chair', 'Notebook', 'Pen Set', 'Monitor Stand', 'Keyboard', 'Mouse Pad', 'Desk Mat', 'Cable Box', 'Lamp Shade', 'Plant Pot', 'Wall Clock'][i], price: 499 + i * 200, rating: (3.5 + (i % 4) * 0.4).toFixed(1), stock: 5 + i }));
+  const signups = new Map();
+  // ui.redesign: the customer form gets new ids, labels, layout and button text (self-healing tests)
+  const ui = { redesign: false, banner: false };
+  // signed-in sessions (cookie sid): admin@... is an admin, others are staff
+  const sessions = new Map();
+  const passwords = { 'admin@acme.io': 'secret', 'staff@acme.io': 'staffpw' };
+  const visits = [];
+  const userOf = (req) => sessions.get(/(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie || '')?.[1]) || null;
   const notes = [];
   const uploads = [];
   const readBody = (req) => new Promise((r) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => r(Buffer.concat(c))); });
   const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const customerForm = (msg = '', v = {}) => page('New customer', `${msg ? `<p role="alert" class="error">${esc(msg)}</p>` : ''}<form action="/customers/create" method="get">
+  const customerForm = (msg = '', v = {}) => ui.redesign ? page('New customer', `${msg ? `<p role="alert" class="error">${esc(msg)}</p>` : ''}<form action="/customers/create" method="get" class="cf-v2">
+        <div class="row"><label for="cf-fullname">Name</label><input id="cf-fullname" name="name" value="${esc(v.name)}"></div>
+        <div class="row"><label for="cf-mail">Email address</label><input id="cf-mail" name="email" type="email" value="${esc(v.email)}"></div>
+        <div class="row"><label for="cf-mobile">Mobile number</label><input id="cf-mobile" name="phone" type="tel" value="${esc(v.phone)}"></div>
+        <div class="row"><label for="cf-org">Company name</label><input id="cf-org" name="company" maxlength="40" value="${esc(v.company)}"></div>
+        <div class="actions"><a href="/customers">Cancel</a> <button type="submit" class="primary">Save</button></div></form>`) : page('New customer', `${msg ? `<p role="alert" class="error">${esc(msg)}</p>` : ''}<form action="/customers/create" method="get">
         <label for="name">Full name</label><input id="name" name="name" value="${esc(v.name)}">
         <label for="cemail">Email</label><input id="cemail" name="email" type="email" value="${esc(v.email)}">
         <label for="phone">Mobile</label><input id="phone" name="phone" type="tel" value="${esc(v.phone)}">
@@ -22,6 +40,26 @@ export function startFixtureSite(port = 0) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (html, code = 200) => { res.writeHead(code, { 'content-type': 'text/html' }); res.end(html); };
+    if (url.pathname === '/robots.txt') { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('User-agent: *\nDisallow: /private\n'); }
+    if (url.pathname === '/products' || url.pathname === '/private/products') {
+      const q = String(url.searchParams.get('q') || '').toLowerCase();
+      const list = products.filter((p) => !q || p.name.toLowerCase().includes(q));
+      const n = Math.max(1, Number(url.searchParams.get('page')) || 1);
+      const pageItems = list.slice((n - 1) * 4, n * 4);
+      const more = n * 4 < list.length;
+      const money = (v) => '₹' + v.toLocaleString('en-IN') + '.00';
+      return send(page('Products', `<form action="/products" method="get"><label for="q">Search</label><input id="q" name="q" value="${esc(q)}"><button type="submit">Search</button></form>
+        <div class="grid">${pageItems.map((p) => `<div class="card"><h3 class="name"><a href="/products/${p.id}">${esc(p.name)}</a></h3>${bugs.missingPrices && p.id % 2 ? '' : `<span class="price">${money(p.price)}</span>`} <span class="rating">${p.rating}</span></div>`).join('')}</div>
+        <nav class="pages">${n > 1 ? `<a href="/products?page=${n - 1}${q ? `&q=${q}` : ''}">Previous</a>` : ''} ${more ? `<a rel="next" href="${url.pathname}?page=${n + 1}${q ? `&q=${q}` : ''}">Next</a>` : ''}</nav>`));
+    }
+    if (/^\/products\/\d+$/.test(url.pathname)) {
+      const p = products.find((x) => x.id === Number(url.pathname.split('/').pop()));
+      if (!p) return send(page('Not found', ''), 404);
+      return send(page(p.name, `<p class="stock">In stock: ${p.stock}</p><p class="sku">SKU-${p.id}</p>`));
+    }
+    if (url.pathname === '/prices') {
+      return send(page('Price list', `<table id="prices"><thead><tr><th>Item</th><th>Price</th><th>Updated</th></tr></thead><tbody>${products.slice(0, 5).map((p) => `<tr><td><a href="/products/${p.id}">${esc(p.name)}</a></td><td>₹${p.price}</td><td>2026-11-0${(p.id % 9) + 1}</td></tr>`).join('')}</tbody></table>`));
+    }
     if (url.pathname === '/' || url.pathname === '/login') {
       return send(page('Sign in', `<form action="/session" method="get">
         <label for="email">Email</label><input id="email" name="email" type="email">
@@ -29,11 +67,54 @@ export function startFixtureSite(port = 0) {
         <button type="submit" data-testid="login-submit">Sign in</button></form>`));
     }
     if (url.pathname === '/session') {
-      if (url.searchParams.get('password') !== 'secret') return send(page('Sign in failed', '<p id="error">Wrong password</p><a href="/login">Try again</a>'));
-      res.writeHead(302, { location: '/dashboard' }); return res.end();
+      const email = String(url.searchParams.get('email') || '').toLowerCase();
+      if (url.searchParams.get('password') !== (passwords[email] || 'secret')) return send(page('Sign in failed', '<p id="error">Wrong password</p><a href="/login">Try again</a>'));
+      const sid = Math.random().toString(36).slice(2);
+      sessions.set(sid, { email, role: email.startsWith('admin') ? 'admin' : 'staff' });
+      res.writeHead(302, { location: '/dashboard', 'set-cookie': `sid=${sid}; Path=/; HttpOnly` }); return res.end();
+    }
+    if (url.pathname === '/account') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      visits.push({ path: '/account', email: u.email });
+      return send(page('Account', `<p id="who">Signed in as ${esc(u.email)} (${u.role})</p>`));
+    }
+    if (url.pathname === '/admin') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      if (u.role !== 'admin' && !bugs.adminOpen) return send(page('Forbidden', '<p>Access denied: admins only.</p>'), 403);
+      return send(page('Admin', '<p>Admin settings</p>'));
     }
     if (url.pathname === '/dashboard') {
-      return send(page('Dashboard', `<p>Welcome back.</p><a href="/orders/new" role="button" aria-label="New order">+ New order</a>`));
+      visits.push({ path: '/dashboard', ua: req.headers['user-agent'] || '' });
+      if (bugs.slowDashboard) await new Promise((r) => setTimeout(r, bugs.slowDashboard));
+      const now = new Date().toTimeString().slice(0, 8);
+      return send(page('Dashboard', `${ui.banner ? '<div style="background:#b91c1c;color:#fff;padding:60px 20px;font-size:28px">Big sale this week</div>' : ''}<p>Welcome back. Last update ${now}</p>${bugs.imageNoAlt ? '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40">' : ''}<a href="/orders/new" role="button" aria-label="New order">+ New order</a>`));
+    }
+    // --- sign-up with an email code and a confirm link (the email goes to mail.port over SMTP)
+    if (url.pathname === '/signup') {
+      return send(page('Sign up', `<form action="/signup/send" method="get"><label for="semail">Email</label><input id="semail" name="email" type="email"><button type="submit">Create account</button></form>`));
+    }
+    if (url.pathname === '/signup/send') {
+      const email = String(url.searchParams.get('email') || '').toLowerCase();
+      const code = String(100000 + Math.floor(Math.random() * 900000));
+      const token = Math.random().toString(36).slice(2, 12);
+      signups.set(email, { code, token, verified: false });
+      const host = req.headers.host;
+      await sendMail(mail.port, email, 'Your sign-up code', `Hello,\r\n\r\nYour verification code is ${code}.\r\nOr confirm your email: http://${host}/verify?token=${token}\r\n`, `<p>Your verification code is <b>${code}</b>.</p><p><a href="http://${host}/verify?token=${token}">Confirm my email</a></p>`).catch((e) => mail.sent.push({ error: e.message }));
+      mail.sent.push({ to: email, code, token });
+      return send(page('Check your email', `<p>We sent a code to ${esc(email)}.</p><form action="/signup/code" method="get"><input type="hidden" name="email" value="${esc(email)}"><label for="code">Code</label><input id="code" name="code"><button type="submit">Verify</button></form>`));
+    }
+    if (url.pathname === '/signup/code') {
+      const sgn = signups.get(String(url.searchParams.get('email') || '').toLowerCase());
+      if (!sgn || sgn.code !== url.searchParams.get('code')) return send(page('Wrong code', '<p role="alert">That code is not right.</p>'));
+      return send(page('Welcome', `<p>Code accepted for ${esc(url.searchParams.get('email'))}.</p>`));
+    }
+    if (url.pathname === '/verify') {
+      const hit = [...signups.entries()].find(([, v]) => v.token === url.searchParams.get('token'));
+      if (!hit) return send(page('Link expired', '<p>This link is not valid.</p>'), 400);
+      hit[1].verified = true;
+      return send(page('Email verified', `<p>Email verified for ${esc(hit[0])}.</p>`));
     }
     if (url.pathname === '/orders/new') {
       return send(page('New order', `<form action="/orders/create" method="get">
@@ -55,7 +136,7 @@ export function startFixtureSite(port = 0) {
           const list = document.getElementById('notes');
           const render = (n) => { const li = document.createElement('li'); li.id = 'note-' + n.id; li.textContent = n.title + ' '; const b = document.createElement('button'); b.textContent = 'Delete ' + n.title; b.onclick = async () => { if (!confirm('Delete note ' + n.title + '?')) return; const r = await fetch('/api/notes/' + n.id, { method: 'DELETE' }); if (r.ok) { li.remove(); document.getElementById('status').textContent = 'Deleted note #' + n.id; } }; li.appendChild(b); list.appendChild(li); };
           document.getElementById('nf').onsubmit = async (e) => { e.preventDefault(); const r = await fetch('/api/notes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: title.value, body: body.value }) });
-            if (!r.ok) { document.getElementById('status').textContent = 'Could not save (' + r.status + ')'; return; } const n = await r.json(); render(n); document.getElementById('status').textContent = 'Saved note #' + n.id + ': ' + n.title; };
+            if (!r.ok) { document.getElementById('status').textContent = 'Could not save (' + r.status + ')'; return; } const n = await r.json(); render(n); const d = await (await fetch('/api/notes/' + n.id)).json(); document.getElementById('status').textContent = 'Saved note #' + n.id + ': ' + (d.title || n.title); };
         </script>`));
     }
     if (url.pathname === '/api/notes' && req.method === 'POST') {
@@ -63,7 +144,7 @@ export function startFixtureSite(port = 0) {
       if (bugs.notesApiError) { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":"db down"}'); }
       const n = { id: 100 + notes.length + 1, title: body.title || '', body: body.body || '' };
       notes.push(n);
-      res.writeHead(201, { 'content-type': 'application/json' }); return res.end(JSON.stringify(n));
+      res.writeHead(201, { 'content-type': 'application/json' }); return res.end(JSON.stringify(bugs.notesApiShape ? { id: n.id, name: n.title, body: n.body } : n));
     }
     if (/^\/api\/notes\/\d+$/.test(url.pathname) && req.method === 'DELETE') {
       const id = Number(url.pathname.split('/').pop());
@@ -73,6 +154,8 @@ export function startFixtureSite(port = 0) {
     }
     if (/^\/api\/notes\/\d+$/.test(url.pathname)) {
       const n = notes.find((x) => x.id === Number(url.pathname.split('/').pop()));
+      // the page's fetch gets JSON; opening the URL in the browser gets a page
+      if (!/text\/html/.test(req.headers.accept || '')) { res.writeHead(n ? 200 : 404, { 'content-type': 'application/json' }); return res.end(JSON.stringify(n || { error: 'not found' })); }
       return send(page(n ? 'Note' : 'No note', n ? `<h2 id="note-title">${esc(n.title)}</h2>` : '<p>Not found</p>'), n ? 200 : 404);
     }
     // --- upload, drag and drop, hover menu, iframe
@@ -141,10 +224,38 @@ export function startFixtureSite(port = 0) {
     send(page('Not found', ''), 404);
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => {
-    resolve({ server, orders, customers, notes, uploads, bugs, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
+    resolve({ server, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
   }));
 }
 
 if (process.argv[1] && process.argv[1].endsWith('site.mjs')) {
   startFixtureSite(Number(process.argv[2] || 0)).then(s => console.log(s.url));
 }
+
+/** Send a message over SMTP (what an app does to send its sign-up mail). */
+export function sendMail(port, to, subject, text, html) {
+  if (!port) return Promise.reject(new Error('no mail server'));
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1');
+    const boundary = 'b' + Date.now();
+    const msg = [`From: Shop <noreply@shop.test>`, `To: ${to}`, `Subject: ${subject}`, 'MIME-Version: 1.0', `Content-Type: multipart/alternative; boundary="${boundary}"`, '', `--${boundary}`, 'Content-Type: text/plain; charset=utf-8', '', text, `--${boundary}`, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '', html.replace(/=/g, '=3D'), `--${boundary}--`, ''].join('\r\n');
+    const cmds = ['EHLO shop.test', 'MAIL FROM:<noreply@shop.test>', `RCPT TO:<${to}>`, 'DATA', `${msg}\r\n.`, 'QUIT'];
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', (d) => {
+      buf += d;
+      // one reply line (or the last line of a multi-line reply) per command
+      while (/^\d{3} .*\r\n/m.test(buf)) {
+        const m = /^(\d{3}) .*\r\n/m.exec(buf);
+        buf = buf.slice(m.index + m[0].length);
+        if (m[1][0] === '4' || m[1][0] === '5') { sock.destroy(); return reject(new Error(`SMTP ${m[0].trim()}`)); }
+        const next = cmds.shift();
+        if (next === undefined) { sock.end(); return resolve(); }
+        sock.write(`${next}\r\n`);
+      }
+    });
+    sock.on('error', reject);
+    sock.on('close', () => resolve());
+  });
+}
+

@@ -44,7 +44,8 @@ Commands:
   graph                        Retrieve project automation graph hierarchy
   match '<intent>'             Fuzzy match user prompt to saved test flows
   batch [--feature=<id>]       Batch run all flows or flows in feature
-  recorder-daemon              (internal) background recorder started by automation_record_start`;
+  recorder-daemon              (internal) background recorder started by automation_record_start
+  inbox-daemon [--port 1025]   (internal) test inbox (SMTP) started by automation_inbox`;
 
 async function main() {
   try {
@@ -79,6 +80,13 @@ async function main() {
         return;
       }
 
+      case 'inbox-daemon': {
+        // Started by automation_inbox { action: "start" }; keeps running until stopped.
+        const { runInboxDaemon } = await import('../src/inbox/inbox.mjs');
+        await runInboxDaemon(Number(flags.port) || 1025);
+        return;
+      }
+
       case 'tools': {
         return done({ ok: true, tools: TOOL_DEFS });
       }
@@ -106,7 +114,7 @@ async function main() {
           flow: pos[0],
           continueOnError: !!flags.continue,
           headless: !!flags.headless,
-          autoCommitHealing: !!flags['auto-commit'] || !!flags.autoCommit,
+          healing: flags['auto-commit'] || flags.autoCommit ? 'auto' : flags.healing || undefined,
         }, { cwd: flags.cwd || process.cwd(), onProgress: progress });
         return done(r, r.ok ? 0 : 1);
       }

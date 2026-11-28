@@ -11,6 +11,7 @@ import { negativeCases, acceptancePoint, judgeCase } from './data/negative.mjs';
 import { readHistory, createdValues } from './data/runData.mjs';
 import { recordFinding, resolveFinding, loadIssues, saveIssues, updateIssue, issuesMarkdown } from './issues/tracker.mjs';
 import { loadProject, saveProject } from './graph/project.mjs';
+import { runContext, cleanOpts } from './env/runContext.mjs';
 
 export const MORE_TOOL_DEFS = [
   {
@@ -23,6 +24,8 @@ export const MORE_TOOL_DEFS = [
         fields: { type: 'array', items: { type: 'string' }, description: 'Only these fields (node ids or field names); default all generated fields' },
         cases: { type: 'array', items: { type: 'string' }, description: 'Only these case ids (e.g. "email-no-at", "empty", "too-long", "script")' },
         maxCases: { type: 'number', description: 'At most this many cases (default 24)' },
+        env: { type: 'string', description: 'Environment to run on (automation_environments)' },
+        role: { type: 'string', description: 'User role to run as (automation_roles); default the flow\'s role' },
       },
       required: ['flow'],
     },
@@ -39,6 +42,8 @@ export const MORE_TOOL_DEFS = [
         request: { type: 'object', description: 'Instead of a flow: { method: "DELETE", url: "http://app/api/customers?email={value}", headers? }' },
         limit: { type: 'number', description: 'At most this many records (default 20)' },
         dryRun: { type: 'boolean', description: 'Only list what would be deleted' },
+        env: { type: 'string', description: 'Environment to run on (automation_environments)' },
+        role: { type: 'string', description: 'User role to run as (automation_roles); default the flow\'s role' },
       },
       required: ['flow'],
     },
@@ -114,17 +119,18 @@ function loadFlow(cwd, resolveFlowPath, name) {
   return { fp, flow: ensureFlowGraph(JSON.parse(fs.readFileSync(fp, 'utf8'))) };
 }
 
-function startUrlOf(flow) {
-  const u = flow.startUrl || flow.steps?.[0]?.url;
-  return u && /^https?:/i.test(u) ? u : undefined;
+/** A run session for a run context (device / browser), or the plain browser. */
+async function withRcSession(rc, url, fn) {
+  return withSession(url, fn, rc);
 }
 
-async function withSession(url, fn) {
-  const session = await getBrowserSession({ headless: false, url });
+async function withSession(url, fn, rc = null) {
+  const session = rc ? await rc.open(url) : await getBrowserSession({ headless: false, url });
   try {
     return await fn(session);
   } finally {
-    if (!session.isCdp) await closeSession(session);
+    if (session.close) await session.close();
+    else if (!session.isCdp) await closeSession(session);
   }
 }
 
@@ -156,10 +162,14 @@ async function negative(params, cwd, ctx) {
   if (!todo.length) return { ok: true, text: `No negative cases for "${flow.name}".${skipped.length ? `\nSkipped: ${skipped.join('; ')}` : ''} Fields need a "generate" data rule (see automation_flow_data).`, data: { results: [] } };
 
   const results = [];
-  await withSession(startUrlOf(flow), async (session) => {
+  const rc = runContext(cwd, params, flow, ctx);
+  await withRcSession(rc, rc.startUrl(flow), async (session) => {
+    const signIn = await rc.prepare(session);
+    if (!signIn.ok) throw new Error(`Could not run as ${rc.role}: ${signIn.error}`);
     for (const { field, accept, c } of todo) {
-      if (startUrlOf(flow)) await session.page.goto(startUrlOf(flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
+      if (rc.startUrl(flow)) await session.page.goto(rc.startUrl(flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
       const run = await runFlow(session, fp, {
+        ...cleanOpts(rc.runOpts),
         cwd,
         dataMode: 'fresh',
         overrides: { [field.id]: c.value },
@@ -253,15 +263,18 @@ export async function runDataset(params, cwd, ctx) {
   if (!Object.keys(map).length && !varCols.length) return { ok: false, text: `No column of ${params.dataset} matches a field of "${flow.name}". Columns: ${headers.join(', ')}. Fields: ${flow.steps.filter((s) => s.action === 'fill' || s.action === 'select').map((s) => `${s.id} ${s.fieldName || s.label}`).join(', ')}` };
   const rows = records.slice(0, Math.max(1, Math.min(200, Number(params.maxRows) || 50)));
   const results = [];
-  await withSession(startUrlOf(flow), async (session) => {
+  const rc = runContext(cwd, params, flow, ctx);
+  await withRcSession(rc, rc.startUrl(flow), async (session) => {
+    const signIn = await rc.prepare(session);
+    if (!signIn.ok) throw new Error(`Could not run as ${rc.role}: ${signIn.error}`);
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
-      if (startUrlOf(flow)) await session.page.goto(startUrlOf(flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
+      if (rc.startUrl(flow)) await session.page.goto(rc.startUrl(flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
       const overrides = {};
       for (const [col, id] of Object.entries(map)) if (row[col] !== '' && row[col] != null) overrides[id] = row[col];
       const vars = {};
       for (const c of varCols) vars[c.slice(4)] = row[c];
-      const run = await runFlow(session, fp, { cwd, dataMode: 'fresh', overrides, overrideSource: `row ${i + 1}`, vars, inputs: params.inputs || {} });
+      const run = await runFlow(session, fp, { ...cleanOpts(rc.runOpts), cwd, dataMode: 'fresh', overrides, overrideSource: `row ${i + 1}`, vars: { ...(rc.runOpts.vars || {}), ...vars }, inputs: params.inputs || {} });
       const expect = String(row.expect || row.Expect || 'pass').toLowerCase();
       const wantFail = /fail|reject|error/.test(expect);
       const failed = run.results.find((r) => r.status === 'failed');
@@ -310,10 +323,13 @@ async function cleanup(params, cwd, ctx) {
     }
   } else {
     const cf = loadFlow(cwd, ctx.resolveFlowPath, params.cleanupFlow);
-    await withSession(startUrlOf(cf.flow), async (session) => {
+    const rc = runContext(cwd, params, cf.flow, ctx);
+    await withRcSession(rc, rc.startUrl(cf.flow), async (session) => {
+      const signIn = await rc.prepare(session);
+      if (!signIn.ok) throw new Error(`Could not run as ${rc.role}: ${signIn.error}`);
       for (const v of todo) {
-        if (startUrlOf(cf.flow)) await session.page.goto(startUrlOf(cf.flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
-        const run = await runFlow(session, cf.fp, { cwd, dataMode: 'fresh', vars: { 'cleanup.value': v }, trackIssues: false });
+        if (rc.startUrl(cf.flow)) await session.page.goto(rc.startUrl(cf.flow), { waitUntil: 'domcontentloaded' }).catch(() => {});
+        const run = await runFlow(session, cf.fp, { ...cleanOpts(rc.runOpts), cwd, dataMode: 'fresh', vars: { ...(rc.runOpts.vars || {}), 'cleanup.value': v }, trackIssues: false });
         const failed = run.results.find((r) => r.status === 'failed');
         results.push({ value: v, ok: run.ok, error: failed?.error, runId: run.runId });
       }

@@ -3,7 +3,12 @@ import path from 'node:path';
 import { SelectorResolver } from './resolver.mjs';
 import { FlightRecorder } from '../telemetry/flightRecorder.mjs';
 import { reasonAboutStepFailure, captureViewportInteractiveElements } from '../ai/reasoningEngine.mjs';
-import { commitHealedFlow } from './autoUpdater.mjs';
+import { recordHeal, rejectedTargets, decideHeals } from './heal.mjs';
+import { rebaseFlow, readEnvSecrets, roleSecrets, readEnvConfig } from '../env/environments.mjs';
+import { createChecker, changedPage } from './checks.mjs';
+import { inboxConfig, runEmailStep, lastTypedEmail } from '../inbox/inbox.mjs';
+import { loadScraper } from '../scrape/store.mjs';
+import { runScraper } from '../scrape/run.mjs';
 import { ensureFlowGraph, getNode, nextNodeId, resolveValue, samePage, pagePattern } from '../flow/graph.mjs';
 import { evaluateCondition } from '../flow/targets.mjs';
 import { readSecrets } from '../flow/secrets.mjs';
@@ -160,6 +165,13 @@ export async function runFlow(session, flowInput, options = {}) {
     flow = flowInput;
   }
   flow = ensureFlowGraph(JSON.parse(JSON.stringify(flow)));
+  // Another environment: the recorded site's URLs move to its base URL (see src/env/environments.mjs)
+  if (options.baseUrl) flow = rebaseFlow(flow, options.baseUrl);
+  // Self-healing: 'suggest' (default) heals lost elements for this run and keeps the new target as
+  // a suggestion; 'auto' also writes it into the flow; 'off' fails the step instead.
+  const healingMode = ['auto', 'off'].includes(options.healing) ? options.healing : 'suggest';
+  const heals = [];
+  const scrapes = [];
 
   const { page } = session || {};
   if (typeof page?.bringToFront === 'function') {
@@ -198,7 +210,7 @@ export async function runFlow(session, flowInput, options = {}) {
   const flowStartTime = Date.now();
 
   // Walk the flow graph from its entry (or options.fromNode), following decisions.
-  const secrets = readSecrets(cwd);
+  const secrets = roleSecrets({ ...readSecrets(cwd), ...readEnvSecrets(cwd, options.envName), ...(options.secrets || {}) }, options.role);
   const inputs = options.inputs || {};
   // Form data for this run: new values from each field's data rule ("fresh", the default), the
   // recorded values ("recorded"), or the values of an earlier run (replayRun).
@@ -206,11 +218,18 @@ export async function runFlow(session, flowInput, options = {}) {
   const replayValues = options.replayRun ? readRunValues(cwd, options.replayRun) : null;
   const plan = planRunData(flow, { mode: dataMode, seed: options.seed, history: readHistory(cwd), replayValues, overrides: options.overrides || null, overrideSource: options.overrideSource || 'given' });
   const dataUsed = [];
+  const typedValues = [];
+  // screenshots, accessibility and speed (src/runner/checks.mjs)
+  const checker = createChecker({
+    cwd, flow, flowPath: flowFilePath, runId, runDir, options,
+    generatedValues: () => [...dataUsed.filter((d) => d.source !== 'recorded' && d.source !== 'secret').map((d) => d.value), ...Object.values(varsSet)],
+  });
   let lastStepStart = 0;
   let prevStepStart = 0;
   // Variables: saved ones (from earlier flows), plus any given for this run; values set during the
   // run (exportAs, extract) are saved at the end.
-  const vars = { ...readVars(cwd), ...(options.vars || {}) };
+  const vars = { ...readVars(cwd, options.varsEnv), ...(options.vars || {}) };
+  const resolveOpts = (nodeId) => ({ healing: healingMode === 'off' ? 'off' : 'on', rejected: rejectedTargets(cwd, flow.id || flowSlug, nodeId) });
   const varsSet = {};
   // Browser dialogs: answered as the flow's next "dialog" node says (armed before the action).
   let dialogPolicy = null;
@@ -267,6 +286,7 @@ export async function runFlow(session, flowInput, options = {}) {
 
     recorder.setStep(stepIndex, { action: act, description: step.description });
 
+    const beforeUrl = typeof page?.url === 'function' ? page.url() : null;
     let stepError = null;
     let layerUsed = '';
     let healed = false;
@@ -344,7 +364,7 @@ export async function runFlow(session, flowInput, options = {}) {
           const scope = step.frame ? await scopeFor(page, step.frame) : page;
           let text;
           if (step.selectorSet && Object.values(step.selectorSet).some((v) => typeof v === 'string' && v)) {
-            const res = await resolver.resolve(scope, step.selectorSet, step.description, step);
+            const res = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
             text = await res.locator.innerText({ timeout: 5000 });
           } else {
             text = await scope.locator('body').innerText({ timeout: 5000 });
@@ -359,7 +379,7 @@ export async function runFlow(session, flowInput, options = {}) {
         case 'drag': {
           if (!page) break;
           const scope = step.frame ? await scopeFor(page, step.frame) : page;
-          const from = await resolver.resolve(scope, step.selectorSet, step.description, step);
+          const from = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
           const to = await resolver.resolve(scope, step.to, `drop target of ${step.description}`, {});
           await from.locator.dragTo(to.locator, { timeout: 5000 });
           layerUsed = from.layerUsed;
@@ -384,7 +404,7 @@ export async function runFlow(session, flowInput, options = {}) {
             if (up.created.length) layerUsed = `placeholder files: ${up.created.join(', ')}`;
           }
           try {
-            const res = await resolver.resolve(scope, step.selectorSet, step.description, step);
+            const res = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
             layerUsed = res.layerUsed;
             healed = res.healed;
             healedStrategy = res.strategy || '';
@@ -392,12 +412,18 @@ export async function runFlow(session, flowInput, options = {}) {
               healingDetails = {
                 strategy: healedStrategy,
                 healedSelector: res.healedSelector,
+                selectorSet: res.selectorSet,
+                described: res.described,
+                matchedOn: res.matchedOn,
                 confidence: res.confidence || 0.85,
-                explanation: `Resolved via deterministic DOM scan (Layer 6A)`,
+                explanation: res.strategy === 'FINGERPRINT'
+                  ? `Found ${res.described} by ${(res.matchedOn || []).join(', ')} (its saved selectors no longer match)`
+                  : 'Found by the step description (its saved selectors no longer match)',
               };
             }
             await executeLocatorAction(res.locator, act, step);
           } catch (firstErr) {
+            if (healingMode === 'off') throw firstErr;
             // First attempt failed — invoke AI Real-Time Reasoning Engine
             const preTelemetry = recorder.getStepTelemetry(stepIndex);
             aiDiagnosis = await reasonAboutStepFailure({
@@ -422,7 +448,7 @@ export async function runFlow(session, flowInput, options = {}) {
               }
 
               try {
-                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step);
+                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
                 await executeLocatorAction(retryRes.locator, act, step);
                 healed = true;
                 healedStrategy = 'BACKOFF_RETRY';
@@ -462,13 +488,6 @@ export async function runFlow(session, flowInput, options = {}) {
                     explanation: retryAi.explanation,
                   };
 
-                  if (options.autoCommitHealing && flowFilePath) {
-                    try {
-                      commitHealedFlow(flowFilePath, stepIndex, healingDetails);
-                    } catch (commitErr) {
-                      console.warn(`[Executor] Auto-commit healing failed: ${commitErr.message}`);
-                    }
-                  }
                 } else {
                   throw new Error(`Step failed after API backoff retry: ${retryErr.message}`);
                 }
@@ -481,7 +500,7 @@ export async function runFlow(session, flowInput, options = {}) {
                 await page.waitForTimeout(500);
 
                 // Retry original locator resolution
-                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step);
+                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
                 await executeLocatorAction(retryRes.locator, act, step);
                 healed = true;
                 healedStrategy = 'DISMISS_OVERLAY';
@@ -514,19 +533,44 @@ export async function runFlow(session, flowInput, options = {}) {
                 explanation: aiDiagnosis.explanation,
               };
 
-              // Auto-commit fix to flow.json and recompile spec if requested
-              if (options.autoCommitHealing && flowFilePath) {
-                try {
-                  commitHealedFlow(flowFilePath, stepIndex, healingDetails);
-                } catch (commitErr) {
-                  console.warn(`[Executor] Auto-commit healing failed: ${commitErr.message}`);
-                }
-              }
             } else {
               // Cannot be healed automatically; throw original or diagnostic error
               throw firstErr;
             }
           }
+          break;
+        }
+
+        case 'email': {
+          // wait for the email this step expects, read a link or a code into a variable
+          const nodeValue = (id) => {
+            const used = [...dataUsed].reverse().find((d) => d.nodeId === id);
+            return used ? used.value : plan.values[id]?.value ?? getNode(flow, id)?.value;
+          };
+          let to = rawStep.to ? String(rawStep.to).replace(/\{\{node:([^}]+)\}\}/g, (m, id) => nodeValue(id) ?? m) : null;
+          if (to) to = resolveValue(to, { inputs, secrets, vars });
+          if (to && /\{\{/.test(to)) throw new Error(`Email step: cannot work out the address ${rawStep.to}`);
+          const cfg = inboxConfig(readEnvConfig(cwd), options.envName);
+          const got = await runEmailStep(cfg, { ...rawStep, subject: rawStep.subject ? resolveValue(rawStep.subject, { inputs, secrets, vars }) : undefined }, { to: to || lastTypedEmail(dataUsed, typedValues), since: flowStartTime });
+          if (rawStep.name) { vars[rawStep.name] = got.value; varsSet[rawStep.name] = got.value; }
+          step.value = got.value;
+          layerUsed = `EMAIL:${got.message.subject}`.slice(0, 80);
+          if (rawStep.extract === 'link' && rawStep.open !== false && page) {
+            await page.goto(got.value, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          }
+          break;
+        }
+
+        case 'scrape': {
+          // read data with a saved scraper on the page the flow reached; the run keeps it with its history
+          if (!page) break;
+          const spec = loadScraper(cwd, rawStep.scraper);
+          if (!spec) throw new Error(`No scraper "${rawStep.scraper}" (automation_scraper_save)`);
+          const got = await runScraper({ page }, cwd, { ...spec, url: undefined, urls: undefined, flow: undefined }, { here: true, source: { flowId: flow.id || flowSlug, runId, nodeId: rawStep.id } });
+          step.value = String(got.rows.length);
+          layerUsed = `SCRAPE:${got.rows.length} items (+${got.diff.added} −${got.diff.removed} ~${got.diff.changed})`;
+          scrapes.push({ nodeId: rawStep.id, scraper: spec.name, runId: got.runId, count: got.rows.length, added: got.diff.added, removed: got.diff.removed, changed: got.diff.changed, failedChecks: got.checks.filter((c) => !c.ok).map((c) => c.detail) });
+          if (rawStep.minItems != null && got.rows.length < rawStep.minItems) throw new Error(`Scraped ${got.rows.length} item(s), at least ${rawStep.minItems} expected`);
           break;
         }
 
@@ -575,6 +619,24 @@ export async function runFlow(session, flowInput, options = {}) {
 
       if (healed) healedCount++;
       passedCount++;
+      if ((act === 'fill') && step.value != null) typedValues.push(String(step.value));
+      let checkInfo = {};
+      try {
+        checkInfo = await checker.afterStep(page, rawStep, { changedPage: changedPage(rawStep, act, beforeUrl, typeof page?.url === 'function' ? page.url() : null), durationMs });
+      } catch {}
+      // a healed step with a new target: keep it as a suggestion (or write it, healing "auto")
+      if (healed && healingDetails && (healingDetails.selectorSet || healingDetails.healedSelector)) {
+        try {
+          const h = recordHeal(cwd, { flow, flowPath: flowFilePath, step: rawStep, healing: healingDetails, runId });
+          if (h) {
+            if (healingMode === 'auto' && flowFilePath && h.status === 'pending') decideHeals(cwd, [h.id], 'accept', { by: 'auto' });
+            heals.push({ id: h.id, nodeId: rawStep.id, label: rawStep.label, from: h.from, to: h.toText, confidence: h.confidence, strategy: h.strategy, applied: healingMode === 'auto' && !!flowFilePath });
+            healingDetails.suggestion = h.id;
+          }
+        } catch (e) {
+          healingDetails.suggestionError = e.message;
+        }
+      }
 
       const stepRecord = {
         stepIndex,
@@ -589,6 +651,9 @@ export async function runFlow(session, flowInput, options = {}) {
         healed,
         healedStrategy,
         healingDetails: healingDetails || undefined,
+        visual: checkInfo.visual,
+        slow: checkInfo.slow,
+        value: act === 'extract' || act === 'email' ? step.value : undefined,
         networkCalls: stepTelemetry.networkCalls,
         consoleErrors: stepTelemetry.consoleErrors,
       };
@@ -728,9 +793,12 @@ export async function runFlow(session, flowInput, options = {}) {
     await page.waitForEvent('framenavigated', { timeout: 1500 }).catch(() => {});
     await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
   }
+  if (failedCount === 0 && !options.untilNode) {
+    try { await checker.finish(page, getNode(flow, pathTaken[pathTaken.length - 1])); } catch {}
+  }
   recorder.stop();
   if (page && typeof page.off === 'function') page.off('dialog', onDialog);
-  try { saveVars(cwd, varsSet, { flowId: flow.id || flowSlug, runId }); } catch {}
+  try { saveVars(cwd, varsSet, { flowId: flow.id || flowSlug, runId, env: options.varsEnv }); } catch {}
 
   const durationMs = Date.now() - flowStartTime;
   const ok = failedCount === 0;
@@ -763,6 +831,15 @@ export async function runFlow(session, flowInput, options = {}) {
     dataSeed: plan.seed,
     dataUsed: dataUsed.map(({ at, ...d }) => d),
     varsSet: Object.keys(varsSet).length ? varsSet : undefined,
+    heals: heals.length ? heals : undefined,
+    scrapes: scrapes.length ? scrapes : undefined,
+    healing: healingMode,
+    env: options.envName || undefined,
+    device: options.device || undefined,
+    browser: options.browser || undefined,
+    ...checker.summary(),
+    baseUrl: options.baseUrl || undefined,
+    role: options.role || undefined,
     unexpectedDialogs: unexpectedDialogs.length ? unexpectedDialogs : undefined,
     summary: `${ok ? 'SUCCESS' : 'FAILED'}: ${passedCount}/${pathTaken.length} steps passed${pathTaken.length !== steps.length ? ` (path of ${pathTaken.length} of ${steps.length} nodes)` : ''} (${healedCount} healed) in ${(durationMs / 1000).toFixed(2)}s`,
   };
@@ -771,6 +848,9 @@ export async function runFlow(session, flowInput, options = {}) {
   try { rememberValues(cwd, flow.id || flowSlug, runSummary.dataUsed, { created: ok && !options.untilNode && !options.fromNode && options.overrideSource !== 'negative' }); } catch {}
   if (options.trackIssues !== false) {
     try { runSummary.issues = recordRunIssues(cwd, flow, runSummary); } catch (e) { runSummary.issues = { error: e.message }; }
+    // what the checks found (screenshots, accessibility, speed) counts as the run's issues too
+    const ci = runSummary.checkIssues || {};
+    if (runSummary.issues && !runSummary.issues.error) for (const k of ['opened', 'reopened', 'updated', 'closed']) runSummary.issues[k] = [...new Set([...(runSummary.issues[k] || []), ...(ci[k] || [])])];
   }
 
   // Persist run-summary.json and latest-run.json

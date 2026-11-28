@@ -48,6 +48,47 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
   values and URLs, rule mode `var`; kept in `automation/data/vars.json` so flows can be chained.
 - **Negative tests** (`src/data/negative.mjs`), **CSV data sets**, **cleanup** of created records,
   **GitHub issues**, **run history**, **explore** and **Playwright export** (`src/moreTools.mjs`).
+- **Self-healing steps** (0.5.0, `src/runner/heal.mjs`). When none of a step's selectors finds its
+  element, it is looked for by its fingerprint (role, text, label, name, placeholder, type, nearby
+  heading). A clear best match is used for the run and kept as a suggestion in
+  `automation/heals/heals.json`; accepting writes it into the flow (the old target stays in
+  `selectorHistory`), rejecting makes that step fail instead of using the match again. `healing`:
+  `suggest` (default), `auto`, `off`.
+- **Editing flows** (`src/flow/edit.mjs`): insert, change, move and delete steps
+  (`automation_flow_edit`; hand-typed targets like `label=Email` are kept as `selectorSet.target`),
+  and record again from a node (`branchOf: { flow, node, replace: true }`).
+- **Environments and roles** (`src/env/`). `automation/environments.json` holds environments (base
+  URL, vars) and roles (sign-in flow, vars, allow/deny paths). A run on an environment moves the
+  recorded site's URLs to its base URL and reads `automation/.secrets.<env>.json` over
+  `.secrets.json`; variables are kept per environment (`vars.<env>.json`, the default environment
+  uses `vars.json`). A run as a role signs in with the role's sign-in flow (`{{var:role.email}}`,
+  `{{secret:role.password}}` from the `<role>.password` secret) and reuses the saved sign-in
+  (`automation/.auth/`, git-ignored) for `maxAgeHours`; an expired one is renewed once.
+  `automation_access_check` opens pages as each role and signed out and files access-control issues.
+- **Checks on replay** (0.6.0, `src/runner/checks.mjs`): after steps that open a page and at the end.
+  Screenshots (`visual: "check"`) against `automation/baselines/<flow>/<env>/<device>/<node>.png`
+  (dates, times, long numbers, generated data and `visualMask` selectors masked; the first run makes
+  the baselines; `automation_visual_approve` takes a new look); accessibility (`a11y`, axe, once per
+  page pattern); speed (navigation timing and largest paint of every page, limits in
+  `automation/budgets.json`, and a slowdown against the median of the flow's last passing runs).
+  Findings are issues: visual-change, accessibility, performance.
+- **Email steps** (`src/inbox/inbox.mjs`): a built-in SMTP inbox (`opscode-automation inbox-daemon`,
+  messages in `<run dir>/inbox/`) or Mailpit / MailHog; an `email` step waits for the message to the
+  address typed earlier in the run (`to: "{{node:n2}}"`) and reads a code or a link into a variable.
+- **API tests** (`src/api/apiTests.mjs`): the recorder keeps request bodies, the answer's JSON shape and
+  ids on each node (`requests`, plus JSON reads in `apiCalls`); passwords in bodies become
+  `{{secret:...}}`. A suite (`automation/api/<flow>.api.json`) chains ids from earlier answers and runs
+  through the browser context's request API (its cookies = the role's sign-in).
+- **Scraper** (0.7.0, `src/scrape/`): `extract.mjs` reads items and typed fields in the page and
+  detects tables, repeated item lists and next links; `run.mjs` follows pages (`next`, `pageParam`,
+  `scroll`), opens detail pages (`follow`), follows robots.txt and waits between pages, and runs data
+  checks (minItems, required, unique, type, range, drop vs the last run → data-quality issues);
+  `store.mjs` keeps scrapers (`automation/scrapers/`) and every run with its diff against the previous
+  one (`automation/data/scrapes/<id>/`), CSV/JSON export. A scraper can run a flow first, and a flow can
+  have a `scrape` step.
+- **Devices and browsers** (`src/env/devices.mjs`): `device` emulates a Playwright device on Opscode's
+  Chromium over CDP (size, pixel ratio, touch, user agent; put back after the run); `browser`
+  launches Playwright's Firefox / WebKit when installed (never downloaded by the agent).
 
 ## Tools
 
@@ -59,7 +100,21 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_record_status` | Live state of the recording, including its graph |
 | `automation_record_stop` | Save the flow (+ Playwright spec) under its feature (`rejoin` for branches) |
 | `automation_flow_get` | A saved flow's nodes and edges, and its last run |
-| `automation_flow_run` | Replay a flow (`data`: fresh/recorded, `times`, `replayRun`, `dataset` CSV, `inputs`, `untilNode`, `fromNode`) |
+| `automation_flow_run` | Replay a flow (`data`: fresh/recorded, `times`, `replayRun`, `dataset` CSV, `inputs`, `untilNode`, `fromNode`, `env`, `role`, `healing`, `visual`, `a11y`, `device`, `browser`) |
+| `automation_heals` / `automation_heal_apply` | Self-healing suggestions; accept (write into the flow) or reject |
+| `automation_flow_edit` | Insert, change, move or delete a flow's steps |
+| `automation_environments` | Environments (base URL, vars) and the default one |
+| `automation_roles` | User roles (sign-in flow, vars, allow/deny), a flow's role, sign in now |
+| `automation_access_check` | Which role can open which page; access-control issues |
+| `automation_visual_approve` | Make a run's screenshots the baselines (closes visual-change issues) |
+| `automation_budgets` | Speed limits (project, flow, page, step) and the last run's page times |
+| `automation_inbox` | Test inbox for email steps: start/stop the built-in SMTP inbox, use Mailpit/MailHog, list |
+| `automation_api_tests` | API tests from a flow's recorded calls: create, run, show |
+| `automation_targets` | Devices and browser engines (and which are installed) |
+| `automation_scrape_detect` | What a page has to scrape: tables, item lists with fields and samples, next link |
+| `automation_scraper_save` | Save a scraper (pages, items, fields, details, key, data checks) |
+| `automation_scrape` | Run a scraper (or a spec); keep the run with history; data checks as issues |
+| `automation_scrape_data` | Scrapers, rows (with filters), history, diff between runs, CSV/JSON export |
 | `automation_flow_data` | Show or change the test data rule of each form field, with sample values |
 | `automation_issues` / `automation_issue_update` | List tracked failures; mark fixed / won't fix, note, assignee |
 | `automation_flow_negative` | Wrong and boundary values per field; accepted ones become issues |
@@ -73,7 +128,7 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_graph_get` / `_save` | Module graph (project, features, flows, layout, dependencies) |
 | `automation_feature_create` / `automation_flow_create` | Add a feature / flow by hand |
 | `automation_flow_compile` | Playwright spec of the main path |
-| `automation_flow_accept_fix` | Keep a healed selector |
+| `automation_flow_accept_fix` | Keep a healed selector (older; prefer `automation_heal_apply`) |
 | `automation_visual_diff` / `automation_audit` / `automation_doctor` | Pixel diff, WCAG audit, diagnostics |
 
 ## CLI
