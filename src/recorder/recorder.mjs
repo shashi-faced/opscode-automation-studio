@@ -21,6 +21,8 @@ import { loadProject, saveProject } from '../graph/project.mjs';
 import { FlowBuilder, ensureFlowGraph, extractSecrets, summarizeFlowGraph, getNode, outgoing } from '../flow/graph.mjs';
 import { applyDataRules } from '../data/generate.mjs';
 import { mergeSecrets } from '../flow/secrets.mjs';
+import { cutAfter } from '../flow/edit.mjs';
+import { describeExchange } from '../api/apiTests.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'opscode-automation.mjs');
 
@@ -34,7 +36,7 @@ const resultFile = () => path.join(runDir(), 'automation-result.json');
 export const recorderLogFile = () => path.join(runDir(), 'automation-recorder.log');
 
 /** Actions that change the page; a navigation right after one is that action's result. */
-const PAGE_ACTIONS = new Set(['goto', 'navigate', 'click', 'press', 'select', 'check', 'uncheck', 'fill', 'upload', 'drag', 'hover', 'dialog']);
+const PAGE_ACTIONS = new Set(['goto', 'navigate', 'click', 'press', 'select', 'check', 'uncheck', 'fill', 'upload', 'drag', 'hover', 'dialog', 'email']);
 const REQUEST_WINDOW_MS = 4000;
 const NAV_RESULT_WINDOW_MS = 4000;
 
@@ -321,6 +323,8 @@ export function getRecorderInjectionScript(flowName = '', recId = '') {
         nearbyHeading: getNearbyHeading(el),
         label: getAssociatedLabel(el),
         tag: (el.tagName || '').toLowerCase(),
+        role: el.getAttribute('role') || inferRole(el) || undefined,
+        id: el.id || undefined,
         inputType: el.type ? String(el.type).toLowerCase() : undefined,
         name: el.getAttribute('name') || undefined,
         placeholder: el.getAttribute('placeholder') || undefined,
@@ -763,17 +767,27 @@ function attachPageEvents(page) {
       const rec = activeRecording;
       if (!rec || !rec.isRecording || !rec.lastActionNodeId) return;
       const method = req.method();
-      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+      if (method === 'HEAD' || method === 'OPTIONS') return;
       if (!['fetch', 'xhr', 'document'].includes(req.resourceType())) return;
       if (Date.now() - (rec.lastActionAt || 0) > REQUEST_WINDOW_MS) return;
       const node = getNode(rec.builder.flow, rec.lastActionNodeId);
       if (!node) return;
       let status = 0;
-      if (!failed) { try { status = (await req.response())?.status() || 0; } catch {} }
+      let resp = null;
+      if (!failed) { try { resp = await req.response(); status = resp?.status() || 0; } catch {} }
       const url = req.url();
+      // JSON reads (GET fetch/xhr) are kept for API tests only (apiCalls); they are not checked on replay
+      if (method === 'GET') {
+        if (req.resourceType() === 'document' || !resp || !/json/i.test(resp.headers()['content-type'] || '')) return;
+        const calls = node.apiCalls || (node.apiCalls = []);
+        if (calls.some((r) => r.pattern === requestPattern(url)) || calls.length >= 10) return;
+        calls.push({ method, url, pattern: requestPattern(url), status, kind: req.resourceType(), at: Date.now(), ...(await describeExchange(req, resp)) });
+        persist();
+        return;
+      }
       const reqs = node.requests || (node.requests = []);
       if (reqs.some((r) => r.method === method && r.pattern === requestPattern(url))) return;
-      reqs.push({ method, url, pattern: requestPattern(url), status, kind: req.resourceType() });
+      reqs.push({ method, url, pattern: requestPattern(url), status, kind: req.resourceType(), at: Date.now(), ...(await describeExchange(req, resp)) });
       persist();
     } catch {}
   };
@@ -821,6 +835,8 @@ export async function startRecording(session, options = {}) {
     if (!flow) return { ok: false, error: `Flow to branch from not found: ${branchOf.flowFile}` };
     base = ensureFlowGraph(flow);
     if (!getNode(base, branchOf.nodeId)) return { ok: false, error: `Node ${branchOf.nodeId} not found in ${branchOf.flowFile}` };
+    // record again from this node: the steps after it are replaced by what is recorded now
+    if (branchOf.replace) base = cutAfter(base, branchOf.nodeId, branchOf.when || 'next').flow;
     cursor = { id: branchOf.nodeId, kind: branchOf.when || 'next' };
   }
 

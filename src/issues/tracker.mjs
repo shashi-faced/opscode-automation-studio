@@ -231,6 +231,14 @@ export function recordFinding(cwd, flow, f) {
   return { id: issue.id, opened, reopened };
 }
 
+/** Like resolveFinding, but returns the id only when it closed the issue (it was "fixed"). */
+export function closeFixedFinding(cwd, flowId, nodeId, category, key, runId) {
+  const store = loadIssues(cwd);
+  const was = store.issues.find((i) => i.fingerprint === `${flowId}|${nodeId}|${category}|${key}`)?.status;
+  const id = resolveFinding(cwd, flowId, nodeId, category, key, runId);
+  return id && was === 'fixed' ? id : null;
+}
+
 /** A finding that is fine now (the app rejects the value again): a "fixed" issue is closed. */
 export function resolveFinding(cwd, flowId, nodeId, category, key, runId) {
   const store = loadIssues(cwd);

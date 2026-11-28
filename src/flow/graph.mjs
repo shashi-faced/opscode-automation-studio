@@ -157,6 +157,8 @@ export function defaultLabel(step) {
     case 'upload': return `Upload ${clip((step.files || []).join(', ') || 'file')}`;
     case 'drag': return `Drag ${t ? `"${clip(t)}"` : 'item'}${step.to?.textSelector ? ` to "${clip(step.to.textSelector)}"` : ''}`;
     case 'extract': return `Read "${clip(String(step.name || 'value'))}"`;
+    case 'scrape': return `Scrape "${clip(String(step.scraper || 'data'))}"`;
+    case 'email': return `Read email: ${step.extract === 'link' ? 'link' : step.extract && step.extract !== 'code' ? 'value' : 'code'}${step.name ? ` → ${clip(String(step.name))}` : ''}`;
     case 'dialog': return `${step.accept === false ? 'Dismiss' : 'Accept'} ${step.dialogType || 'dialog'}`;
     case 'decision': return `If ${describeCondition(step.condition)}`;
     case 'assert_text': return `Expect text "${clip(String(step.value || ''))}"`;
@@ -223,6 +225,20 @@ export function extractSecrets(flow, flowId) {
     secrets[name] = String(s.value);
     s.value = `{{secret:${name}}}`;
   }
+  // a password also sits in the requests the page sent (API test bodies): replace it there too
+  const pairs = Object.entries(secrets).filter(([, v]) => v.length >= 3).flatMap(([n, v]) => [...new Set([v, encodeURIComponent(v), new URLSearchParams({ v }).toString().slice(2)])].map((raw) => [raw, `{{secret:${n}}}`]));
+  if (pairs.length) {
+    for (const s of flow.steps || []) {
+      for (const list of [s.requests, s.apiCalls]) {
+        for (const r of list || []) {
+          for (const k of ['body', 'url']) {
+            if (typeof r[k] !== 'string') continue;
+            for (const [raw, ph] of pairs) if (r[k].includes(raw)) r[k] = r[k].split(raw).join(ph);
+          }
+        }
+      }
+    }
+  }
   return secrets;
 }
 
@@ -266,6 +282,7 @@ export function summarizeFlowGraph(flow) {
 function targetSummary(s) {
   const set = s.selectorSet;
   if (!set) return null;
+  if (set.target) return typeof set.target === 'string' ? set.target : JSON.stringify(set.target);
   return set.primarySelector || (set.ariaSelector ? `role=${set.ariaSelector.role}[name="${set.ariaSelector.name}"]` : null) || (set.textSelector ? `text=${set.textSelector}` : null) || set.cssSelector || null;
 }
 
@@ -276,6 +293,8 @@ function inputSummary(s) {
   if (s.action === 'upload' && s.files) out.files = s.files;
   if (s.action === 'extract') { out.name = s.name; if (s.pattern) out.pattern = s.pattern; }
   if (s.action === 'dialog') out.accept = s.accept !== false;
+  if (s.action === 'scrape') out.scraper = s.scraper;
+  if (s.action === 'email') { out.extract = s.extract || 'code'; if (s.subject) out.subject = s.subject; if (s.name) out.name = s.name; if (s.to) out.to = s.to; }
   if ((s.action === 'goto' || s.action === 'navigate') && s.url) out.url = s.url;
   return Object.keys(out).length ? out : undefined;
 }

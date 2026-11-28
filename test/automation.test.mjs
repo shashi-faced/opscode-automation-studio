@@ -129,7 +129,7 @@ test('2. Selector Resolver & Self-Healing', async (t) => {
       },
       (err) => {
         assert.ok(err instanceof SelectorFailureError);
-        assert.match(err.message, /Could not resolve element/);
+        assert.match(err.message, /Could not find the element/);
         return true;
       }
     );
@@ -303,7 +303,7 @@ test('5. Automation Studio Doctor', async () => {
 });
 
 test('6. Tool Definitions & CLI Tool Runner', async (t) => {
-  await t.test('TOOL_DEFS defines all 28 tools with valid parameters', () => {
+  await t.test('TOOL_DEFS defines all 43 tools with valid parameters', () => {
     const expected = [
       'automation_record_start',
       'automation_record_stop',
@@ -333,6 +333,21 @@ test('6. Tool Definitions & CLI Tool Runner', async (t) => {
       'automation_run_history',
       'automation_explore',
       'automation_export',
+      'automation_heals',
+      'automation_heal_apply',
+      'automation_environments',
+      'automation_roles',
+      'automation_access_check',
+      'automation_flow_edit',
+      'automation_visual_approve',
+      'automation_budgets',
+      'automation_inbox',
+      'automation_api_tests',
+      'automation_targets',
+      'automation_scrape_detect',
+      'automation_scraper_save',
+      'automation_scrape',
+      'automation_scrape_data',
     ];
     const names = TOOL_DEFS.map(t => t.name);
     assert.deepEqual(names.sort(), expected.sort());

@@ -1,4 +1,6 @@
 import { attemptDomScanHealing } from './healing.mjs';
+import { healByFingerprint } from './heal.mjs';
+import { locatorFromTarget } from '../flow/targets.mjs';
 
 export class SelectorFailureError extends Error {
   constructor(details) {
@@ -29,8 +31,13 @@ export class SelectorResolver {
     this.lastHealed = false;
   }
 
-  async resolve(page, selectorSetInput, stepDescription = '', step = {}) {
+  /**
+   * opts.healing: 'on' (default) looks for a lost element by its fingerprint, then by the step's
+   * description; 'off' fails instead. opts.rejected: css selectors not to heal to.
+   */
+  async resolve(page, selectorSetInput, stepDescription = '', step = {}, opts = {}) {
     const set = parseSelectorSet(selectorSetInput);
+    const healing = opts.healing !== 'off';
     this.lastResolvedLayer = '';
     this.lastHealed = false;
 
@@ -53,6 +60,13 @@ export class SelectorResolver {
     }
 
     const strategies = [
+      {
+        // a target typed by hand (a step inserted or edited in the Graph): label=, text=, role, ...
+        name: 'TARGET',
+        label: 'target',
+        try: () => (set.target ? locatorFromTarget(page, set.target) : null),
+        timeout: this.defaultTimeout,
+      },
       {
         name: 'PRIMARY',
         label: 'data-testid/data-cy/data-qa',
@@ -92,6 +106,8 @@ export class SelectorResolver {
     ];
 
     const errors = [];
+    // the first selector tried waits for the page; once it has waited, the others need not
+    let waited = false;
 
     // Attempt standard 5 layers
     for (const strategy of strategies) {
@@ -105,7 +121,9 @@ export class SelectorResolver {
       if (!locator) continue;
 
       try {
-        await locator.waitFor({ state: 'attached', timeout: strategy.timeout });
+        const t = waited ? Math.min(800, strategy.timeout) : strategy.timeout;
+        waited = true;
+        await locator.waitFor({ state: 'attached', timeout: t });
         const count = await locator.count();
         if (count === 0) {
           throw new Error('0 matching elements found');
@@ -134,6 +152,44 @@ export class SelectorResolver {
       }
     }
 
+    if (!healing) {
+      throw new SelectorFailureError({
+        selectorSet: set,
+        stepDescription,
+        attemptedStrategies: errors,
+        message: `Element not found for step "${stepDescription}" (self-healing is off).`,
+      });
+    }
+
+    // LAYER 6: the element by its fingerprint (role, text, label, name, placeholder, type, heading)
+    const fpStep = { ...step, selectorSet: set };
+    const fp = await healByFingerprint(page, fpStep, { rejected: opts.rejected || [] });
+    if (fp.locator) {
+      try {
+        await fp.locator.waitFor({ state: 'attached', timeout: this.defaultTimeout });
+        this.lastResolvedLayer = 'FINGERPRINT_HEALED';
+        this.lastHealed = true;
+        return {
+          locator: fp.locator,
+          layerUsed: 'FINGERPRINT_HEALED',
+          healed: true,
+          strategy: 'FINGERPRINT',
+          confidence: fp.confidence,
+          selectorSet: fp.selectorSet,
+          healedSelector: fp.selectorSet.cssSelector,
+          described: fp.described,
+          matchedOn: fp.matchedOn,
+        };
+      } catch (err) {
+        errors.push(`FINGERPRINT: ${err.message}`);
+      }
+    } else {
+      errors.push(`FINGERPRINT: ${fp.failed}`);
+      if (fp.rejected) {
+        throw new SelectorFailureError({ selectorSet: set, stepDescription, attemptedStrategies: errors, message: `Element not found for step "${stepDescription}": ${fp.failed}.` });
+      }
+    }
+
     // LAYER 6A: Deterministic DOM Scanning fallback
     try {
       const healed = await attemptDomScanHealing(page, {
@@ -141,7 +197,7 @@ export class SelectorResolver {
         ...step,
       });
 
-      if (healed && healed.selector) {
+      if (healed && healed.selector && !(opts.rejected || []).includes(healed.selector)) {
         const healedLoc = page.locator(healed.selector);
         await healedLoc.waitFor({ state: 'attached', timeout: this.defaultTimeout });
         if ((await healedLoc.count()) > 0) {
@@ -154,6 +210,7 @@ export class SelectorResolver {
             strategy: healed.strategy,
             confidence: healed.confidence,
             healedSelector: healed.selector,
+            selectorSet: { cssSelector: healed.selector },
           };
         }
       }
@@ -166,7 +223,7 @@ export class SelectorResolver {
       selectorSet: set,
       stepDescription,
       attemptedStrategies: errors,
-      message: `Could not resolve element for step "${stepDescription}" using any of 5 selector layers or DOM scan healing.`,
+      message: `Could not find the element for step "${stepDescription}" by its selectors or by what it looked like when recorded. ${errors.filter((e) => /^FINGERPRINT/.test(e)).join('; ')}`,
     });
   }
 

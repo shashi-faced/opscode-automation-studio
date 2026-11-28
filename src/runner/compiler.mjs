@@ -45,6 +45,25 @@ export function buildPlaywrightLocatorCode(step, options = {}) {
   const set = step.selectorSet || {};
   const candidates = [];
 
+  // a target typed by hand (a step inserted or edited in the Graph)
+  if (set.target) {
+    const t = set.target;
+    if (typeof t === 'string') {
+      const m = /^(text|label|placeholder|testid|testId)=(.*)$/s.exec(t.trim());
+      if (m) {
+        const v = JSON.stringify(m[2].replace(/^"(.*)"$/s, '$1'));
+        candidates.push(m[1] === 'text' ? `page.getByText(${v})` : m[1] === 'label' ? `page.getByLabel(${v})` : m[1] === 'placeholder' ? `page.getByPlaceholder(${v})` : `page.getByTestId(${v})`);
+      } else candidates.push(`page.locator(${JSON.stringify(t)})`);
+    } else if (t && typeof t === 'object') {
+      if (t.selector) candidates.push(`page.locator(${JSON.stringify(t.selector)})`);
+      else if (t.testId) candidates.push(`page.getByTestId(${JSON.stringify(t.testId)})`);
+      else if (t.role) candidates.push(`page.getByRole(${JSON.stringify(t.role)}${t.name ? `, { name: ${JSON.stringify(t.name)} }` : ''})`);
+      else if (t.label) candidates.push(`page.getByLabel(${JSON.stringify(t.label)})`);
+      else if (t.placeholder) candidates.push(`page.getByPlaceholder(${JSON.stringify(t.placeholder)})`);
+      else if (t.text) candidates.push(`page.getByText(${JSON.stringify(t.text)})`);
+    }
+  }
+
   if (set.primarySelector) {
     if (set.primarySelector.startsWith('[data-testid="') && set.primarySelector.endsWith('"]')) {
       const id = set.primarySelector.slice(14, -2);
@@ -127,6 +146,11 @@ function compileOne(step, act, desc, locatorCode, index, options) {
     }
     case 'dialog':
       return `${desc}\n    // dialog answered by the handler set before the previous step`;
+    case 'scrape':
+      return `${desc}\n    // scrape step (scraper "${String(step.scraper || '').replace(/[\r\n"]/g, ' ')}"): run by Automation Studio, which keeps the data`;
+    case 'email':
+      // reading the test inbox needs Automation Studio (or your own mail helper): the value is given as VAR_<NAME>
+      return `${desc}\n    // email step (${step.extract || 'code'}${step.subject ? `, subject "${String(step.subject).replace(/[\r\n]/g, ' ')}"` : ''}): read from the test inbox by Automation Studio; here from the environment\n    vars[${JSON.stringify(step.name || 'email.code')}] = process.env.${'VAR_' + String(step.name || 'email.code').toUpperCase().replace(/[^A-Z0-9]+/g, '_')} ?? '';${step.extract === 'link' && step.open !== false ? `\n    if (vars[${JSON.stringify(step.name || 'email.link')}]) await page.goto(vars[${JSON.stringify(step.name || 'email.link')}]);` : ''}`;
     case 'extract': {
       const src = step.selectorSet ? locatorCode : `page.locator('body')`;
       const pat = step.pattern ? `.match(new RegExp(${JSON.stringify(step.pattern)}, 'i'))` : '';

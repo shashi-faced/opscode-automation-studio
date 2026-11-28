@@ -14,6 +14,11 @@ import { commitHealedFlow } from './runner/autoUpdater.mjs';
 import { compareImages } from './runner/visual.mjs';
 import { auditPage } from './runner/audit.mjs';
 import { runDoctor } from './doctor.mjs';
+import { runContext, cleanOpts } from './env/runContext.mjs';
+import { cutAfter } from './flow/edit.mjs';
+import { STUDIO_TOOL_DEFS, STUDIO_TOOL_NAMES, runStudioTool } from './studioTools.mjs';
+import { QA_TOOL_DEFS, QA_TOOL_NAMES, runQaTool } from './qaTools.mjs';
+import { SCRAPE_TOOL_DEFS, SCRAPE_TOOL_NAMES, runScrapeTool } from './scrapeTools.mjs';
 import {
   loadProject,
   saveProject,
@@ -40,7 +45,7 @@ export const TOOL_DEFS = [
         featureId: { type: 'string', description: 'Optional feature group ID to assign this flow under' },
         branchOf: {
           type: 'object',
-          description: 'Record a branch of an existing flow instead of a new flow: { flow, node, when: "yes" | "no" | "next" }. Get the browser to that node first (automation_flow_run with untilNode). url is then optional.',
+          description: 'Record a branch of an existing flow instead of a new flow: { flow, node, when: "yes" | "no" | "next" }. Get the browser to that node first (automation_flow_run with untilNode). url is then optional. Record again from a node: { flow, node, replace: true }: the steps after the node are replaced by the new recording; the flow is replayed up to the node first (prepare: false to skip that).',
         },
       },
       required: [],
@@ -62,7 +67,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'automation_step',
-    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}.',
+    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. scrape (scraper, minItems?): read data with a saved scraper on this page (the data is kept with its history). email (extract: "code" | "link" | a regex, name, subject?, to?): wait for an email in the test inbox (automation_inbox) to the address typed earlier in the flow and read a one-time code or a sign-up link from it (a link is opened unless open: false). Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}.',
     parameters: {
       type: 'object',
       properties: {
@@ -78,9 +83,16 @@ export const TOOL_DEFS = [
         sensitive: { type: 'boolean', description: 'fill only: the value is a password or secret; it is stored outside flow.json' },
         data: { description: 'fill/select only: test data rule for replays. "fixed" (always this value), a kind ("email", "fullName", "phone", "company", "number", "date", ...: a new realistic value every run), a pattern ("ORD-{n:5}", "{firstName} QA {tag}"), or an object { mode: "generate"|"fixed"|"list"|"any", kind, pattern, values, min, max }. Omit it and a rule is suggested when the flow is saved.' },
         exportAs: { type: 'string', description: 'fill/select only: publish the value typed in each run as a variable (e.g. "customer.email") that later steps and other flows use as {{var:customer.email}}' },
-        to: { description: 'drag only: the drop target (same forms as target)' },
+        to: { description: 'drag only: the drop target (same forms as target). email only: the address (default: the email typed last in this flow)' },
+        extract: { type: 'string', description: 'email only: "code" (a 4-8 digit code, default), "link" (a verify/confirm/reset link) or a regular expression' },
+        subject: { type: 'string', description: 'email only: part of the subject to wait for' },
+        contains: { type: 'string', description: 'email only: text the email must contain' },
+        linkText: { type: 'string', description: 'email + link only: text of the link to take' },
+        open: { type: 'boolean', description: 'email + link only: open the link (default true)' },
         files: { description: 'upload only: file name(s) in automation/files/ or paths; a missing file is created as a small placeholder' },
-        name: { type: 'string', description: 'extract only: variable name to set' },
+        name: { type: 'string', description: 'extract / email: variable name to set' },
+        scraper: { type: 'string', description: 'scrape only: the saved scraper to run on this page' },
+        minItems: { type: 'number', description: 'scrape only: fail the step with fewer items' },
         pattern: { type: 'string', description: 'extract only: regular expression; its first group (or the whole match) is the value, e.g. "Order #(\\d+)"' },
         frame: { description: 'The iframe the element is in: a CSS selector of the iframe ("#payment"), its name, or part of its URL' },
         dialog: { description: 'A browser dialog (alert/confirm/prompt) this action opens: "accept" (default when given), "dismiss", or { accept, text } for a prompt' },
@@ -139,6 +151,14 @@ export const TOOL_DEFS = [
         times: { type: 'number', description: 'Run the flow this many times in a row, each with different data (1-20, default 1)' },
         replayRun: { type: 'string', description: 'Run id of an earlier run: replay with exactly the data that run used (to reproduce a failure or verify a fix)' },
         dataset: { type: 'string', description: 'A CSV file in the workspace: run once per row. Column names are field names or node ids (a column "expect" = pass/fail, "var:<name>" columns set variables); other fields get fresh data' },
+        env: { type: 'string', description: 'Environment to run on (automation_environments): the recorded site\'s URLs move to its base URL, and its secrets and variables are used. Default: the default environment, else the recorded URLs' },
+        role: { type: 'string', description: 'User role to run as (automation_roles): signs in with the role\'s sign-in flow first (or reuses its saved sign-in). "guest" runs signed out. Default: the flow\'s role, if it has one' },
+        freshSignIn: { type: 'boolean', description: 'Sign in again for the role instead of reusing the saved sign-in' },
+        healing: { type: 'string', enum: ['suggest', 'auto', 'off'], description: 'When a step\'s element is not found by its selectors: "suggest" (default) finds it by what it looked like when recorded, continues, and keeps the new target as a suggestion (automation_heals); "auto" also writes it into the flow; "off" fails the step' },
+        visual: { type: 'string', enum: ['check', 'update', 'off'], description: 'Screenshot comparison after each step that opens a page and at the end: "check" compares with the baselines (the first run makes them; generated data, dates and numbers are masked) and a difference becomes a visual-change issue; "update" makes this run\'s screenshots the baselines. Default: the flow\'s setting, else off' },
+        a11y: { description: 'Accessibility check (axe) of every page the run reaches: true (serious and critical problems become issues) or "all" (every problem)' },
+        device: { type: 'string', description: 'Run as a phone or tablet: "phone", "tablet", "iPhone 14", "Pixel 7", "iPad Mini", ... (default desktop)' },
+        browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (default chromium, Opscode\'s browser). firefox and webkit need Playwright\'s builds installed' },
       },
       required: ['flow'],
     },
@@ -304,6 +324,13 @@ export const TOOL_DEFS = [
         continueOnError: { type: 'boolean', description: 'Whether to continue running subsequent flows if one fails (default: false)' },
         headless: { type: 'boolean', description: 'Run headlessly (default: false)' },
         data: { type: 'string', enum: ['fresh', 'recorded'], description: 'Form data for the flows: fresh (default) or recorded' },
+        env: { type: 'string', description: 'Environment to run on (automation_environments)' },
+        role: { type: 'string', description: 'Run every flow as this role (default: each flow\'s own role, if any)' },
+        healing: { type: 'string', enum: ['suggest', 'auto', 'off'], description: 'Self-healing mode (see automation_flow_run)' },
+        visual: { type: 'string', enum: ['check', 'update', 'off'], description: 'Screenshot comparison (see automation_flow_run)' },
+        a11y: { description: 'Accessibility check of every page (see automation_flow_run)' },
+        device: { type: 'string', description: 'Phone / tablet (see automation_flow_run)' },
+        browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (see automation_flow_run)' },
       },
       required: [],
     },
@@ -324,6 +351,9 @@ export const TOOL_DEFS = [
     },
   },
   ...MORE_TOOL_DEFS,
+  ...STUDIO_TOOL_DEFS,
+  ...QA_TOOL_DEFS,
+  ...SCRAPE_TOOL_DEFS,
 ];
 
 function resolveFlowPath(cwd, input) {
@@ -406,6 +436,15 @@ export async function runTool(name, params = {}, context = {}) {
   if (MORE_TOOL_NAMES.has(name)) {
     return runMoreTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
   }
+  if (SCRAPE_TOOL_NAMES.has(name)) {
+    return runScrapeTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
+  }
+  if (QA_TOOL_NAMES.has(name)) {
+    return runQaTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
+  }
+  if (STUDIO_TOOL_NAMES.has(name)) {
+    return runStudioTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
+  }
 
   switch (name) {
     case 'automation_record_start': {
@@ -417,8 +456,16 @@ export async function runTool(name, params = {}, context = {}) {
         const flow = ensureFlowGraph(JSON.parse(fs.readFileSync(fp, 'utf8')));
         const nodeId = params.branchOf.node || params.branchOf.nodeId;
         if (!getNode(flow, nodeId)) return { ok: false, text: `Node "${nodeId}" is not in ${path.relative(cwd, fp)}. Nodes: ${flow.steps.map((n) => n.id).join(', ')}` };
-        branchOf = { flowFile: fp, nodeId, when: params.branchOf.when || 'next' };
+        branchOf = { flowFile: fp, nodeId, when: params.branchOf.when || 'next', replace: !!params.branchOf.replace };
         branchBaseCount = flow.steps.length;
+        if (branchOf.replace) {
+          branchBaseCount = cutAfter(flow, nodeId, branchOf.when).flow.steps.length;
+          // put the browser where that node left it, so the recording continues from there
+          if (params.branchOf.prepare !== false) {
+            const prep = await runTool('automation_flow_run', { flow: fp, untilNode: nodeId, data: params.branchOf.data || 'fresh', env: params.env, role: params.role, workspace: params.workspace }, context);
+            if (!prep.ok) return { ok: false, text: `Could not replay "${flow.name}" up to ${nodeId} to record from there:\n${prep.text}` };
+          }
+        }
       } else if (!params.url) {
         return { ok: false, text: 'Missing required parameter "url" (or "branchOf" to record a branch of a saved flow).' };
       }
@@ -439,7 +486,9 @@ export async function runTool(name, params = {}, context = {}) {
       return {
         ok: true,
         text: branchOf
-          ? `🔴 Recording the "${branchOf.when}" branch from ${branchOf.nodeId} of "${res.flowName}" in ${where}.\nDo the branch's actions (or call automation_step), then automation_record_stop (pass rejoin to join the main path again).`
+          ? branchOf.replace
+            ? `🔴 Recording "${res.flowName}" again from ${branchOf.nodeId} in ${where} (the browser is where ${branchOf.nodeId} left it). The steps after ${branchOf.nodeId} are replaced by what you record now. Do the actions (or call automation_step), then automation_record_stop.`
+            : `🔴 Recording the "${branchOf.when}" branch from ${branchOf.nodeId} of "${res.flowName}" in ${where}.\nDo the branch's actions (or call automation_step), then automation_record_stop (pass rejoin to join the main path again).`
           : `🔴 Recording started for flow "${res.flowName}" at ${res.currentUrl || res.startUrl} in ${where}.\n\nEvery click, typed value, choice and page change is recorded as a node. Do the feature's actions in the browser, or call automation_step for each action. Then call automation_record_stop.`,
         data: res,
       };
@@ -577,42 +626,63 @@ export async function runTool(name, params = {}, context = {}) {
       if (params.dataset) return runDataset(params, cwd, { resolveFlowPath });
 
       let startUrl;
+      let flowData = null;
       try {
-        const flowData = JSON.parse(fs.readFileSync(flowPath, 'utf8'));
+        flowData = JSON.parse(fs.readFileSync(flowPath, 'utf8'));
         startUrl = flowData.startUrl || (flowData.steps && flowData.steps[0] && (flowData.steps[0].url || flowData.steps[0].value));
         if (startUrl && !/^https?:\/\//i.test(startUrl) && startUrl !== 'about:blank' && !startUrl.startsWith('file://')) {
           startUrl = 'https://' + startUrl;
         }
       } catch {}
+      let rc;
+      try {
+        rc = runContext(cwd, params, flowData, { resolveFlowPath });
+      } catch (e) {
+        return { ok: false, text: e.message };
+      }
+      startUrl = rc.startUrl(flowData) || startUrl;
 
       let session;
       try {
-        session = await getBrowserSession({
-          headless: params.headless ?? false,
-          url: params.fromNode ? undefined : startUrl,
-        });
+        session = await rc.open(params.fromNode ? undefined : startUrl, { headless: params.headless ?? false });
       } catch (err) {
-        return { ok: false, text: `Failed to connect to browser session: ${err.message}` };
+        return { ok: false, text: /not installed for Playwright|Unknown (device|browser)/.test(err.message) ? err.message : `Failed to connect to browser session: ${err.message}` };
       }
 
       const times = Math.max(1, Math.min(20, Number(params.times) || 1));
       try {
         const runs = [];
+        let signIn = null;
+        if (rc.role) {
+          signIn = await rc.prepare(session);
+          if (!signIn.ok) return { ok: false, text: `Could not run as ${rc.role}: ${signIn.error}`, data: { signIn } };
+        }
+        const once = () => runFlow(session, flowPath, {
+          cwd,
+          continueOnError: !!params.continueOnError,
+          onProgress: context.onProgress,
+          inputs: params.inputs || {},
+          untilNode: params.untilNode || null,
+          fromNode: params.fromNode || null,
+          dataMode: params.data === 'recorded' ? 'recorded' : 'fresh',
+          replayRun: params.replayRun || null,
+          ...cleanOpts(rc.runOpts),
+        });
         for (let t = 0; t < times; t++) {
-          if (t > 0 && startUrl && session.page) {
+          if ((t > 0 || rc.role) && startUrl && session.page && !params.fromNode) {
             await session.page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
           }
-          runs.push(await runFlow(session, flowPath, {
-            cwd,
-            continueOnError: !!params.continueOnError,
-            autoCommitHealing: !!params.autoCommitHealing,
-            onProgress: context.onProgress,
-            inputs: params.inputs || {},
-            untilNode: params.untilNode || null,
-            fromNode: params.fromNode || null,
-            dataMode: params.data === 'recorded' ? 'recorded' : 'fresh',
-            replayRun: params.replayRun || null,
-          }));
+          let r = await once();
+          // a saved sign-in that has expired fails early: sign in again and run once more
+          if (!r.ok && signIn?.how === 'saved' && (r.results.findIndex((x) => x.status === 'failed') <= 2)) {
+            signIn = await rc.prepare(session, rc.role, { fresh: true });
+            if (signIn.ok) {
+              if (startUrl) await session.page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+              r = await once();
+              r.signedInAgain = true;
+            }
+          }
+          runs.push(r);
         }
         const res = runs[runs.length - 1];
 
@@ -652,23 +722,38 @@ export async function runTool(name, params = {}, context = {}) {
           return {
             ok: passed === runs.length,
             text: `${passed}/${runs.length} runs passed with different data:\n${lines.join('\n')}`,
-            data: { runs: runs.map((r) => ({ runId: r.runId, ok: r.ok, summary: r.summary, dataUsed: r.dataUsed, issues: r.issues, failed: r.results.filter((x) => x.status === 'failed').map(({ networkCalls, consoleErrors, ...x }) => x) })) },
+            data: { runs: runs.map((r) => ({ runId: r.runId, ok: r.ok, summary: r.summary, dataUsed: r.dataUsed, issues: r.issues, heals: r.heals, failed: r.results.filter((x) => x.status === 'failed').map(({ networkCalls, consoleErrors, ...x }) => x) })) },
           };
         }
 
+        const healText = (r) => (r.heals || []).length
+          ? `Self-healed ${r.heals.length} step(s): ${r.heals.map((h) => `${h.nodeId} "${h.label}": ${h.from} → ${h.to} (${h.id}${h.applied ? ', written into the flow' : ''})`).join('; ')}.${r.heals.some((h) => !h.applied) ? ' Check them: automation_heal_apply accept (or reject if it is the wrong element).' : ''}`
+          : '';
+        const checksText = (r) => {
+          const parts = [];
+          const vis = r.visual || [];
+          if (vis.length) {
+            const changed = vis.filter((v) => v.status === 'changed');
+            const fresh = vis.filter((v) => v.status === 'new' || v.status === 'updated');
+            parts.push(`Screenshots: ${vis.length} checked${changed.length ? `, ${changed.length} look different (${changed.map((v) => `${v.nodeId} ${v.diffPercent}%`).join(', ')}: approve with automation_visual_approve if intended)` : ''}${fresh.length ? `, ${fresh.length} new baseline(s)` : ''}.`);
+          }
+          const a = (r.a11y || []).filter((p) => p.problems?.length);
+          if (r.a11y?.length) parts.push(`Accessibility: ${r.a11y.length} page(s) checked${a.length ? `; problems on ${a.map((p) => `${p.page} (${p.problems.map((x) => x.rule).join(', ')})`).join('; ')}` : ', no serious problems'}.`);
+          if (r.speed?.length) parts.push(`Slow: ${r.speed.map((x) => `${x.page || x.nodeId} ${x.metric} ${x.value} ms (limit ${x.limit})`).join('; ')}.`);
+          if (r.scrapes?.length) parts.push(`Scraped: ${r.scrapes.map((x) => `${x.scraper} ${x.count} item(s) (+${x.added} −${x.removed} ~${x.changed})${x.failedChecks.length ? `, failed checks: ${x.failedChecks.join('; ')}` : ''}`).join('; ')}.`);
+          return parts.join('\n');
+        };
         const stepSummary = res.results.map(r => `  - ${r.nodeId || 'Step ' + r.stepIndex} [${r.action}] ${r.label || ''}: ${r.status.toUpperCase()} (${r.durationMs}ms)${r.outcome !== undefined ? ` → ${r.outcome ? 'yes' : 'no'}` : ''}${r.healed ? ' [Self-Healed: ' + r.healedStrategy + ']' : ''}${r.error ? ' -> ' + r.error : ''}`).join('\n');
         // Keep the result line small (the app keeps 64 KB of output): drop per-step network logs.
         res.results = res.results.map(({ networkCalls, consoleErrors, ...r }) => ({ ...r, networkCallCount: (networkCalls || []).length, consoleErrorCount: (consoleErrors || []).length }));
 
         return {
           ok: res.ok,
-          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}: ${res.summary}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
+          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
           data: res,
         };
       } finally {
-        if (!session.isCdp) {
-          await closeSession(session);
-        }
+        await session.close();
       }
     }
 
@@ -937,6 +1022,8 @@ export async function runTool(name, params = {}, context = {}) {
         headless: params.headless ?? false,
         onProgress: context.onProgress,
         dataMode: params.data === 'recorded' ? 'recorded' : 'fresh',
+        envParams: { env: params.env, role: params.role, healing: params.healing },
+        resolveFlowPath,
       });
       return {
         ok: res.ok,

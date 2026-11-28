@@ -9,8 +9,12 @@ import { normalizeRule } from '../data/generate.mjs';
 import { scopeFor, resolveUploadFiles } from '../flow/frames.mjs';
 import { readVars, saveVars, extractFrom } from '../data/vars.mjs';
 import { resolveValue } from '../flow/graph.mjs';
+import { inboxConfig, runEmailStep } from '../inbox/inbox.mjs';
+import { readEnvConfig } from '../env/environments.mjs';
+import { loadScraper } from '../scrape/store.mjs';
+import { runScraper } from '../scrape/run.mjs';
 
-export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision'];
+export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'email', 'scrape', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision'];
 
 function pickPage(session, url) {
   let pages = [];
@@ -138,6 +142,49 @@ export async function performStep(params = {}, context = {}) {
         saveVars(cwd, { [params.name]: extracted });
         break;
       }
+      case 'email': {
+        // read a sign-up link or a one-time code from the test inbox (src/inbox/inbox.mjs)
+        const extract = params.extract || 'code';
+        const name = params.name || (extract === 'link' ? 'email.link' : 'email.code');
+        const steps = recording ? rec.steps || [] : [];
+        const fills = steps.filter((x) => x.action === 'fill' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(x.value || '')));
+        const given = params.to ? typed(params.to) : null;
+        const src = given ? [...fills].reverse().find((x) => String(x.value).toLowerCase() === given.toLowerCase()) : fills[fills.length - 1];
+        const to = given || src?.value || null;
+        const cfg = inboxConfig(readEnvConfig(cwd), null);
+        const got = await runEmailStep(cfg, { ...params, extract }, { to, since: recording ? (rec.startTime || Date.now() - 600000) : Date.now() - 600000 });
+        extracted = got.value;
+        node = {
+          ...base,
+          // the address typed in that step on each replay (it gets new test data every run)
+          to: src ? `{{node:${src.id}}}` : params.to || undefined,
+          subject: params.subject || undefined,
+          contains: params.contains || undefined,
+          extract,
+          linkText: params.linkText || undefined,
+          name,
+          open: extract === 'link' ? params.open !== false : undefined,
+          timeout: params.timeoutMs ? Number(params.timeoutMs) : undefined,
+          description: base.description || `Read the ${extract === 'link' ? 'link' : extract === 'code' ? 'code' : 'value'} from the email "${got.message.subject}"`,
+        };
+        if (!node.label) node.label = defaultLabel(node);
+        recorded = await announce(page, node, false);
+        saveVars(cwd, { [name]: extracted });
+        if (extract === 'link' && params.open !== false) await page.goto(extracted, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        break;
+      }
+      case 'scrape': {
+        // read data with a saved scraper on this page (kept with its history); recorded as a flow step
+        if (!params.scraper) throw new Error('scrape needs "scraper" (a saved scraper: automation_scraper_save).');
+        const spec = loadScraper(cwd, params.scraper);
+        if (!spec) throw new Error(`No scraper "${params.scraper}".`);
+        const got = await runScraper({ page }, cwd, { ...spec, url: undefined, urls: undefined, flow: undefined }, { here: true, source: { tool: 'automation_step' } });
+        extracted = `${got.rows.length} item(s) (+${got.diff.added} −${got.diff.removed} ~${got.diff.changed})`;
+        node = { ...base, scraper: spec.name, minItems: params.minItems != null ? Number(params.minItems) : undefined, description: base.description || `Scrape ${spec.name} on this page` };
+        if (!node.label) node.label = defaultLabel(node);
+        recorded = await announce(page, node, false);
+        break;
+      }
       case 'drag': {
         const from = locatorFromTarget(scope, params.target);
         const to = locatorFromTarget(scope, params.to);
@@ -169,7 +216,9 @@ export async function performStep(params = {}, context = {}) {
         };
         if (action === 'fill' || action === 'select') node.value = String(params.value ?? '');
         if (action === 'press') node.key = params.key || 'Enter';
-        if (action === 'fill' && params.sensitive) node.sensitive = true;
+        // a password typed by the agent goes to automation/.secrets.json like one typed by a person
+        const ctx = selectorSet?.domContext || {};
+        if (action === 'fill' && (params.sensitive || ctx.inputType === 'password' || /pass|secret|otp|pin|token/i.test(ctx.name || ctx.id || ''))) node.sensitive = true;
         if (action === 'fill') node.fieldName = params.fieldName || selectorSet?.domContext?.label || undefined;
         if ((action === 'fill' || action === 'select') && params.data != null) node.data = normalizeRule(params.data);
         if ((action === 'fill' || action === 'select') && params.exportAs) node.exportAs = String(params.exportAs);
@@ -243,6 +292,8 @@ export async function performStep(params = {}, context = {}) {
   const parts = [`${recorded ? 'Recorded' : 'Did'}: ${label}${node?.description && node.description !== label ? ` (${node.description})` : ''}`];
   if (action === 'decision') parts.push(`Condition is ${outcome ? 'TRUE' : 'FALSE'}: the next steps go on the "${outcome ? 'yes' : 'no'}" branch.`);
   if (action === 'extract') parts.push(`${params.name} = "${extracted}" (use it as {{var:${params.name}}})`);
+  if (action === 'scrape') parts.push(`Scraped ${extracted}.`);
+  if (action === 'email') parts.push(`${node?.name} = "${extracted}" (use it as {{var:${node?.name}}})`);
   if (dialogNode) parts.push(`Dialog: ${dialogNode.description}`);
   parts.push(`Page now: ${where}`);
   if (!recording) parts.push('(No recording is running, so this step was not saved. Start one with automation_record_start.)');

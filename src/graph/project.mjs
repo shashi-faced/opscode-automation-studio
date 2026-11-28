@@ -4,6 +4,7 @@ import { compileFlowToSpec } from '../runner/compiler.mjs';
 import { ensureFlowGraph } from '../flow/graph.mjs';
 import { runFlow } from '../runner/executor.mjs';
 import { getBrowserSession, closeSession } from '../cdp/session.mjs';
+import { runContext, cleanOpts } from '../env/runContext.mjs';
 
 function slugify(text) {
   return String(text || '')
@@ -610,7 +611,7 @@ export async function batchRunFlows(cwd, options = {}) {
 
   let session;
   try {
-    session = await getBrowserSession({ headless: !!headless });
+    session = await runContext(cwd, options.envParams || {}, null, { resolveFlowPath: options.resolveFlowPath }).open(undefined, { headless: !!headless });
   } catch (err) {
     return {
       ok: false,
@@ -632,6 +633,7 @@ export async function batchRunFlows(cwd, options = {}) {
   const results = [];
   let passedCount = 0;
   let failedCount = 0;
+  let lastRole = null;
 
   try {
     for (let i = 0; i < runSequence.length; i++) {
@@ -662,7 +664,18 @@ export async function batchRunFlows(cwd, options = {}) {
         };
       } else {
         try {
+          // environment, role and healing mode for this flow
+          const flowJson = JSON.parse(fs.readFileSync(fullFlowPath, 'utf8'));
+          const rc = runContext(cwd, options.envParams || {}, flowJson, { resolveFlowPath: options.resolveFlowPath });
+          if (rc.role && rc.role !== lastRole) {
+            const signIn = await rc.prepare(session);
+            if (!signIn.ok) throw new Error(`Could not sign in as ${rc.role}: ${signIn.error}`);
+            lastRole = rc.role;
+          }
+          const start = rc.startUrl(flowJson);
+          if (start && session.page) await session.page.goto(start, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
           res = await runFlow(session, fullFlowPath, {
+            ...cleanOpts(rc.runOpts),
             cwd,
             continueOnError,
             dataMode: options.dataMode,
@@ -694,6 +707,7 @@ export async function batchRunFlows(cwd, options = {}) {
         status,
         durationMs: res.durationMs,
         summary: res.summary,
+        heals: res.heals,
       });
 
       saveProject(cwd, project);
@@ -713,9 +727,7 @@ export async function batchRunFlows(cwd, options = {}) {
       }
     }
   } finally {
-    if (!session.isCdp) {
-      await closeSession(session);
-    }
+    await session.close();
   }
 
   const ok = failedCount === 0;
