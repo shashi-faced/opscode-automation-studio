@@ -370,3 +370,17 @@ step inside that flow.
 Not done: no scheduling button for scrapers in the app (ask the agent for a routine); no proxy or
 login-wall handling (on purpose).
 
+
+## Status of part 7 (2026-11-30)
+
+Version 0.8.0 (47 tools): parallel batch runs (worker browsers with their own sign-ins, dependency
+order kept), run only the flows a change affects (PR or git diff → routes, API paths, element texts,
+file paths, affects.json; shared files → all; prerequisites added), an HTML report per run and a
+shareable one per batch, alerts (Slack, Teams, Discord, webhook, email with the report), flaky-step
+fixes from the run history (wait / longer timeout / retry when nothing happened; never for server
+failures or rejected data), scraper watch rules (alerts on new, gone, changed, limits) and trends.
+
+Tests: `test/part8.test.mjs` (unit: failure kinds and fixes, apply/undo, change matching, patch
+parsing, globs, alert texts, watch rules, trends, SMTP message) and `test/e2e_ops.test.mjs` (real
+Chrome: a flaky step fixed by a retry, three flows in parallel with a report, alerts to a webhook and
+to the built-in SMTP inbox, the flows a diff affects, a price-drop alert from a scraper).

@@ -7,7 +7,7 @@
 // more.
 import { extractInPage, normalizeSpec, typeRows, fieldSpec } from './extract.mjs';
 import { mayVisit } from './robots.mjs';
-import { keyField, readRun, saveRun, slugOf } from './store.mjs';
+import { keyField, readRun, saveRun, slugOf, watchChanges } from './store.mjs';
 import { recordFinding, closeFixedFinding } from '../issues/tracker.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -181,7 +181,8 @@ export async function runScraper(session, cwd, spec, { here = false, source = nu
   const prev = readRun(cwd, id);
   const checks = checkData(spec, res, prev);
   const ok = checks.every((c) => c.ok);
-  const saved = saveRun(cwd, spec, { runId, at: new Date().toISOString(), ok, source, ...res, checks });
+  const watch = spec.watch ? watchChanges(spec.watch, prev?.rows || null, res.rows, keyField(spec)) : undefined;
+  const saved = saveRun(cwd, spec, { runId, at: new Date().toISOString(), ok, source, ...res, checks, watch });
   const pseudo = { id: `scraper:${id}`, name: `Scraper ${spec.name}`, feature: 'Data' };
   const issues = { opened: [], reopened: [], updated: [], closed: [] };
   for (const c of checks) {

@@ -5,6 +5,7 @@ import { ensureFlowGraph } from '../flow/graph.mjs';
 import { runFlow } from '../runner/executor.mjs';
 import { getBrowserSession, closeSession } from '../cdp/session.mjs';
 import { runContext, cleanOpts } from '../env/runContext.mjs';
+import { openWorkerPool } from '../env/devices.mjs';
 
 function slugify(text) {
   return String(text || '')
@@ -567,8 +568,33 @@ export function orderFlowsByDependencies(flows, edges = []) {
   return orderedIds.map(id => flowMap.get(id)).filter(Boolean);
 }
 
+/** Saved batch runs: automation/runs/batches/<batchId>.json (for reports and alerts). */
+export function batchFile(cwd, batchId) {
+  return path.join(cwd, 'automation', 'runs', 'batches', `${batchId}.json`);
+}
+
+export function readBatch(cwd, batchId = 'latest') {
+  const dir = path.join(cwd, 'automation', 'runs', 'batches');
+  let id = batchId;
+  if (!id || id === 'latest') {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => /^batch-\d+\.json$/.test(n)); } catch {}
+    names.sort((a, b) => Number(b.slice(6, -5)) - Number(a.slice(6, -5)));
+    if (!names.length) return null;
+    id = names[0].slice(0, -5);
+  }
+  try { return JSON.parse(fs.readFileSync(batchFile(cwd, id), 'utf8')); } catch { return null; }
+}
+
+function firstFailure(res) {
+  const f = (res.results || []).find((r) => r.status === 'failed');
+  return f ? { nodeId: f.nodeId, label: f.label || f.description || f.nodeId, error: String(f.error || '').split('\n')[0].slice(0, 300) } : null;
+}
+
 /**
- * Runs a batch of flows according to dependencies, updating project.json run status
+ * Runs a batch of flows in dependency order, updating project.json run status. parallel > 1 runs
+ * flows whose prerequisites are done at the same time (0.8.0): the first in Opscode's browser, the
+ * others in headless browser contexts of their own (own cookies and sign-ins).
  */
 export async function batchRunFlows(cwd, options = {}) {
   const {
@@ -579,6 +605,8 @@ export async function batchRunFlows(cwd, options = {}) {
     headless = false,
     onProgress,
   } = options;
+  const parallel = Math.max(1, Math.min(8, Math.floor(Number(options.parallel) || 1)));
+  const envParams = options.envParams || {};
 
   const project = loadProject(cwd);
   let targetFlows = [];
@@ -608,10 +636,23 @@ export async function batchRunFlows(cwd, options = {}) {
   const runSequence = followDependencies
     ? orderFlowsByDependencies(targetFlows, project.canvasLayout?.edges || [])
     : targetFlows;
+  const order = new Map(runSequence.map((f, i) => [f.id, i]));
+  // prerequisites inside this batch (depends-on edges: source runs before target)
+  const needs = new Map(runSequence.map((f) => [f.id, []]));
+  if (followDependencies) {
+    for (const e of (project.canvasLayout?.edges || []).filter((x) => x.type === 'depends-on')) {
+      const src = e.source?.replace(/^flow:/, '');
+      const tgt = e.target?.replace(/^flow:/, '');
+      if (src !== tgt && needs.has(src) && needs.has(tgt)) needs.get(tgt).push(src);
+    }
+  }
+  const batchId = `batch-${Date.now()}`;
+  const startedAt = new Date().toISOString();
+  const t0 = Date.now();
 
   let session;
   try {
-    session = await runContext(cwd, options.envParams || {}, null, { resolveFlowPath: options.resolveFlowPath }).open(undefined, { headless: !!headless });
+    session = await runContext(cwd, envParams, null, { resolveFlowPath: options.resolveFlowPath }).open(undefined, { headless: !!headless });
   } catch (err) {
     return {
       ok: false,
@@ -630,113 +671,150 @@ export async function batchRunFlows(cwd, options = {}) {
     };
   }
 
+  // more browsers for parallel runs
+  const workers = [{ n: 1, session, lastRole: null }];
+  let pool = null;
+  let poolError = null;
+  if (parallel > 1 && runSequence.length > 1) {
+    try {
+      const rc0 = runContext(cwd, envParams, null, { resolveFlowPath: options.resolveFlowPath });
+      pool = await openWorkerPool({ device: rc0.device, browser: rc0.browser });
+      for (let w = 2; w <= Math.min(parallel, runSequence.length); w++) workers.push({ n: w, session: await pool.open(), lastRole: null });
+    } catch (err) {
+      poolError = `Ran one flow at a time: could not open more browsers (${err.message})`;
+    }
+  }
+
   const results = [];
-  let passedCount = 0;
-  let failedCount = 0;
-  let lastRole = null;
+  const done = new Map();
+  let stoppedBy = null;
+  let started = 0;
 
-  try {
-    for (let i = 0; i < runSequence.length; i++) {
-      const flow = runSequence[i];
-      const fullFlowPath = path.resolve(cwd, flow.flowPath);
+  const runOne = async (worker, flow) => {
+    const fullFlowPath = path.resolve(cwd, flow.flowPath);
+    flow.lastRunStatus = 'running';
+    saveProject(cwd, project);
+    const flowIndex = ++started;
+    if (onProgress) onProgress({ flowIndex, totalFlows: runSequence.length, flowName: flow.name, flowId: flow.id, status: 'running', worker: worker.n });
 
-      // Mark running
-      flow.lastRunStatus = 'running';
-      saveProject(cwd, project);
-
-      if (onProgress) {
-        onProgress({
-          flowIndex: i + 1,
-          totalFlows: runSequence.length,
-          flowName: flow.name,
-          flowId: flow.id,
-          status: 'running',
+    let res;
+    if (!fs.existsSync(fullFlowPath)) {
+      res = { ok: false, summary: `Flow file not found: ${flow.flowPath}`, durationMs: 0, results: [] };
+    } else {
+      try {
+        // environment, role and healing mode for this flow
+        const flowJson = JSON.parse(fs.readFileSync(fullFlowPath, 'utf8'));
+        const rc = runContext(cwd, envParams, flowJson, { resolveFlowPath: options.resolveFlowPath });
+        if (rc.role && rc.role !== worker.lastRole) {
+          const signIn = await rc.prepare(worker.session);
+          if (!signIn.ok) throw new Error(`Could not sign in as ${rc.role}: ${signIn.error}`);
+          worker.lastRole = rc.role;
+        }
+        const start = rc.startUrl(flowJson);
+        if (start && worker.session.page) await worker.session.page.goto(start, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+        res = await runFlow(worker.session, fullFlowPath, {
+          ...cleanOpts(rc.runOpts),
+          cwd,
+          continueOnError,
+          dataMode: options.dataMode,
+          stepShots: options.stepShots,
+          onProgress: (p) => {
+            if (onProgress) onProgress({ ...p, flowId: flow.id, flowName: flow.name, worker: worker.n });
+          },
         });
-      }
-
-      let res;
-      if (!fs.existsSync(fullFlowPath)) {
-        res = {
-          ok: false,
-          summary: `Flow file not found: ${flow.flowPath}`,
-          durationMs: 0,
-          results: [],
-        };
-      } else {
-        try {
-          // environment, role and healing mode for this flow
-          const flowJson = JSON.parse(fs.readFileSync(fullFlowPath, 'utf8'));
-          const rc = runContext(cwd, options.envParams || {}, flowJson, { resolveFlowPath: options.resolveFlowPath });
-          if (rc.role && rc.role !== lastRole) {
-            const signIn = await rc.prepare(session);
-            if (!signIn.ok) throw new Error(`Could not sign in as ${rc.role}: ${signIn.error}`);
-            lastRole = rc.role;
-          }
-          const start = rc.startUrl(flowJson);
-          if (start && session.page) await session.page.goto(start, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-          res = await runFlow(session, fullFlowPath, {
-            ...cleanOpts(rc.runOpts),
-            cwd,
-            continueOnError,
-            dataMode: options.dataMode,
-            onProgress: (p) => {
-              if (onProgress) onProgress({ ...p, flowId: flow.id, flowName: flow.name });
-            },
-          });
-        } catch (err) {
-          res = {
-            ok: false,
-            summary: err.message,
-            durationMs: 0,
-            results: [],
-          };
-        }
-      }
-
-      const status = res.ok ? 'pass' : 'fail';
-      flow.lastRunStatus = status;
-      flow.lastRunDurationMs = res.durationMs || 0;
-      flow.lastRunAt = new Date().toISOString();
-
-      if (res.ok) passedCount++; else failedCount++;
-
-      results.push({
-        flowId: flow.id,
-        flowName: flow.name,
-        ok: res.ok,
-        status,
-        durationMs: res.durationMs,
-        summary: res.summary,
-        heals: res.heals,
-      });
-
-      saveProject(cwd, project);
-
-      if (!res.ok && !continueOnError) {
-        for (let j = i + 1; j < runSequence.length; j++) {
-          results.push({
-            flowId: runSequence[j].id,
-            flowName: runSequence[j].name,
-            ok: false,
-            status: 'idle',
-            durationMs: 0,
-            summary: `Skipped because dependency ${flow.name} failed`,
-          });
-        }
-        break;
+      } catch (err) {
+        res = { ok: false, summary: err.message, durationMs: 0, results: [] };
       }
     }
+
+    const status = res.ok ? 'pass' : 'fail';
+    flow.lastRunStatus = status;
+    flow.lastRunDurationMs = res.durationMs || 0;
+    flow.lastRunAt = new Date().toISOString();
+    const r = {
+      flowId: flow.id,
+      flowName: flow.name,
+      ok: res.ok,
+      status,
+      durationMs: res.durationMs,
+      summary: res.summary,
+      heals: res.heals,
+      runId: res.runId,
+      failedStep: res.ok ? undefined : firstFailure(res) || { label: '', error: res.summary },
+      issues: res.issues && !res.issues.error ? res.issues : undefined,
+      env: res.env,
+      role: res.role,
+      worker: worker.n,
+    };
+    results.push(r);
+    done.set(flow.id, r);
+    saveProject(cwd, project);
+    if (!res.ok && !continueOnError && !stoppedBy) stoppedBy = flow.name;
+  };
+
+  try {
+    const pending = [...runSequence];
+    const free = [...workers];
+    const running = new Set();
+    await new Promise((resolve) => {
+      const pump = () => {
+        while (free.length && pending.length && !stoppedBy) {
+          let k = pending.findIndex((f) => needs.get(f.id).every((d) => done.has(d)));
+          if (k < 0 && !running.size) k = 0; // a loop of dependencies: start one anyway
+          if (k < 0) break; // waiting for a prerequisite that is still running
+          const flow = pending.splice(k, 1)[0];
+          const worker = free.shift();
+          const p = runOne(worker, flow)
+            .catch(() => {})
+            .finally(() => { running.delete(p); free.push(worker); free.sort((a, b) => a.n - b.n); pump(); });
+          running.add(p);
+        }
+        if (!running.size) resolve();
+      };
+      pump();
+    });
+    for (const f of pending) {
+      results.push({
+        flowId: f.id,
+        flowName: f.name,
+        ok: false,
+        status: 'idle',
+        durationMs: 0,
+        summary: `Skipped because dependency ${stoppedBy} failed`,
+      });
+    }
   } finally {
+    for (const w of workers.slice(1)) await w.session.close();
+    if (pool) await pool.close();
     await session.close();
   }
 
-  const ok = failedCount === 0;
-  return {
+  results.sort((a, b) => order.get(a.flowId) - order.get(b.flowId));
+  const passedCount = results.filter((r) => r.status === 'pass').length;
+  const failedCount = results.filter((r) => r.status === 'fail').length;
+  const skipped = results.filter((r) => r.status === 'idle').length;
+  const ok = failedCount === 0 && skipped === 0;
+  const durationMs = Date.now() - t0;
+  const out = {
     ok,
-    summary: `Batch run ${ok ? 'PASSED' : 'FAILED'}: ${passedCount}/${runSequence.length} flows passed (${failedCount} failed)`,
+    batchId,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    summary: `Batch run ${ok ? 'PASSED' : 'FAILED'}: ${passedCount}/${runSequence.length} flows passed (${failedCount} failed${skipped ? `, ${skipped} skipped` : ''}) in ${(durationMs / 1000).toFixed(1)}s${workers.length > 1 ? `, ${workers.length} at a time` : ''}`,
     totalFlows: runSequence.length,
     passedFlows: passedCount,
     failedFlows: failedCount,
+    skippedFlows: skipped,
+    parallel: workers.length,
+    poolError: poolError || undefined,
+    durationMs,
+    env: envParams.env || undefined,
+    role: envParams.role || undefined,
     results,
   };
+  try {
+    fs.mkdirSync(path.dirname(batchFile(cwd, batchId)), { recursive: true });
+    fs.writeFileSync(batchFile(cwd, batchId), JSON.stringify(out, null, 2), 'utf8');
+  } catch {}
+  return out;
 }

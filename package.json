@@ -1,6 +1,6 @@
 {
   "name": "@opscode/automation-studio",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Opscode Automation Studio agent: self-healing browser automation, interactive DOM recorder, visual diffing, WCAG accessibility audits, and a web scraper with data history.",
   "type": "module",
   "bin": {

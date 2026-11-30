@@ -86,6 +86,27 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
   `store.mjs` keeps scrapers (`automation/scrapers/`) and every run with its diff against the previous
   one (`automation/data/scrapes/<id>/`), CSV/JSON export. A scraper can run a flow first, and a flow can
   have a `scrape` step.
+- **Parallel runs** (0.8.0, `src/graph/project.mjs`): `automation_batch_run { parallel }` starts every
+  flow whose prerequisites are done; worker 1 is Opscode's browser, the others are contexts of one
+  headless browser (own cookies and sign-ins). Each batch is saved in `automation/runs/batches/`.
+- **Reports** (`src/report/report.mjs`): `report.html` in every run folder (step pictures are small
+  JPEGs in `steps/`); a batch writes one self-contained file in `automation/reports/` (pictures of
+  failed flows inside, at most 12 MB).
+- **Alerts** (`src/alerts/`): channels in `automation/alerts.json` (Slack, Teams, Discord, any webhook,
+  email over SMTP with the report attached); webhook URLs and SMTP passwords live in
+  `automation/.secrets.json` as `alerts.<id>` / `alerts.<id>.password`. Triggers: failure,
+  regression, newIssue, fixed, pass, scrape. Sent after batch runs, scrapes, and flow runs with
+  `alert: true`; a log in `automation/alerts-log.json`.
+- **Flaky steps** (`src/runner/flaky.mjs`): from the last runs, steps that fail now and then get a
+  fix by the kind of failure: `waitBefore` (load / networkidle), `timeoutMs`, `resultTimeoutMs`,
+  `retry { times, delayMs }` (only when the page did not change and nothing but reads was sent).
+  Server failures and rejected test data get no fix. `flakyFix.prev` keeps the old values for undo.
+- **Change impact** (`src/impact/affected.mjs`): reads a PR (`gh pr diff`) or a git range, and matches
+  the changed lines and paths with each flow's routes, API paths and element texts, plus
+  `automation/affects.json` globs; shared files affect every flow; prerequisites are added.
+- **Scraper watch and trends**: a scraper's `watch` picks changes worth an alert (new, gone, changed
+  fields, a minimum change, a direction, an item crossing a limit); `automation_scrape_data`
+  `trend` follows a number field over the runs.
 - **Devices and browsers** (`src/env/devices.mjs`): `device` emulates a Playwright device on Opscode's
   Chromium over CDP (size, pixel ratio, touch, user agent; put back after the run); `browser`
   launches Playwright's Firefox / WebKit when installed (never downloaded by the agent).
@@ -114,7 +135,7 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_scrape_detect` | What a page has to scrape: tables, item lists with fields and samples, next link |
 | `automation_scraper_save` | Save a scraper (pages, items, fields, details, key, data checks) |
 | `automation_scrape` | Run a scraper (or a spec); keep the run with history; data checks as issues |
-| `automation_scrape_data` | Scrapers, rows (with filters), history, diff between runs, CSV/JSON export |
+| `automation_scrape_data` | Scrapers, rows (with filters), history, diff between runs, trend of a number field, CSV/JSON export |
 | `automation_flow_data` | Show or change the test data rule of each form field, with sample values |
 | `automation_issues` / `automation_issue_update` | List tracked failures; mark fixed / won't fix, note, assignee |
 | `automation_flow_negative` | Wrong and boundary values per field; accepted ones become issues |
@@ -123,7 +144,11 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_run_history` | Pass rate, last runs, flaky / failing / slow steps per flow |
 | `automation_explore` | Crawl an app, list pages and forms, propose (and lay out) features and flows |
 | `automation_export` | Playwright project (one test per flow and branch path) with a CI workflow |
-| `automation_batch_run` | Run all flows of a feature in dependency order |
+| `automation_batch_run` | Run all flows of a feature in dependency order (`parallel`, `title`, report, alerts) |
+| `automation_affected` | Flows a PR / git diff / list of files affects (and run them) |
+| `automation_report` | HTML report of a run or a batch (`share`: one file with the pictures) |
+| `automation_flaky` | Flaky steps, why, and the fix (wait or retry); apply / undo |
+| `automation_alerts` | Alert channels (Slack, Teams, Discord, webhook, email), triggers, test |
 | `automation_flow_match` | Find a saved flow for a request |
 | `automation_graph_get` / `_save` | Module graph (project, features, flows, layout, dependencies) |
 | `automation_feature_create` / `automation_flow_create` | Add a feature / flow by hand |
