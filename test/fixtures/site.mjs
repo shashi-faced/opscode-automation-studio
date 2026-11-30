@@ -9,7 +9,7 @@ const page = (title, body) => `<!doctype html><html lang="en"><head><meta charse
 export function startFixtureSite(port = 0) {
   const orders = [];
   const customers = [];
-  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false };
+  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false };
   // ui.banner: a big banner on the dashboard (screenshot tests); mail.port: SMTP server sign-up mail goes to
   const mail = { port: 0, sent: [] };
   // a product catalogue to scrape: 12 products, 4 per page, each with a detail page
@@ -182,7 +182,14 @@ export function startFixtureSite(port = 0) {
     if (url.pathname === '/menu') {
       return send(page('Menu', `<style>.sub{display:none}.menu:hover .sub{display:block}</style><div class="menu"><span id="more">More ▾</span><div class="sub"><a href="/reports">Reports</a></div></div>`));
     }
-    if (url.pathname === '/reports') return send(page('Reports', '<p>Monthly report</p>'));
+    if (url.pathname === '/reports') return send(page('Reports', bugs.reportsDown ? '<p>Not available right now</p>' : '<p>Monthly report</p>'));
+    // a button that appears when a slow API answers (bugs.lateButtonMs): a flaky step
+    if (url.pathname === '/api/ready') { await new Promise((r) => setTimeout(r, bugs.lateButtonMs)); res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"ready":true}'); }
+    if (url.pathname === '/late') {
+      return send(page('Checkout', `<p id="state">Loading…</p><div id="slot"></div><script>
+        fetch('/api/ready').then(() => { document.getElementById('state').textContent = 'Ready'; const b = document.createElement('button'); b.textContent = 'Continue'; b.onclick = () => { document.getElementById('state').textContent = 'Order placed'; }; document.getElementById('slot').appendChild(b); });
+        </script>`));
+    }
     if (url.pathname === '/widget') {
       return send(page('Checkout', `<iframe id="pay" name="pay" src="/frame-form" style="width:420px;height:160px"></iframe>`));
     }

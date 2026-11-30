@@ -103,7 +103,7 @@ export function saveRun(cwd, spec, run, { keep = 50 } = {}) {
   };
   fs.writeFileSync(path.join(dir, `${run.runId}.json`), JSON.stringify(saved, null, 2), 'utf8');
   const hist = readHistoryOf(cwd, id);
-  hist.push({ runId: run.runId, at: run.at, count: run.rows.length, pages: run.pages?.length || 0, added: d.added.length, removed: d.removed.length, changed: d.changed.length, problems: (run.checks || []).filter((c) => !c.ok).length, ok: run.ok, source: run.source || null });
+  hist.push({ runId: run.runId, at: run.at, count: run.rows.length, pages: run.pages?.length || 0, added: d.added.length, removed: d.removed.length, changed: d.changed.length, problems: (run.checks || []).filter((c) => !c.ok).length, watched: run.watch?.total || 0, ok: run.ok, source: run.source || null });
   const drop = hist.length > keep ? hist.splice(0, hist.length - keep) : [];
   for (const h of drop) { try { fs.unlinkSync(path.join(dir, `${h.runId}.json`)); } catch {} }
   fs.writeFileSync(path.join(dir, 'history.json'), JSON.stringify(hist, null, 2), 'utf8');
@@ -128,4 +128,98 @@ export function filterRows(rows, query = {}) {
     if (q && typeof q === 'object') return typeof v === 'number' && (q.min == null || v >= q.min) && (q.max == null || v <= q.max);
     return String(v ?? '').toLowerCase().includes(String(q).toLowerCase());
   }));
+}
+
+/** A readable name for a row: name / title / the first text that is not a link. */
+export function rowName(r, key) {
+  for (const k of ['name', 'title', 'product', 'item', 'label']) if (typeof r[k] === 'string' && r[k].trim()) return r[k].trim().slice(0, 80);
+  const t = Object.entries(r).find(([k, v]) => !k.startsWith('__') && k !== key && typeof v === 'string' && v.trim() && !/^https?:/i.test(v));
+  return t ? t[1].trim().slice(0, 80) : key ? String(r[key] ?? '') : '';
+}
+
+/**
+ * Changes worth an alert (0.8.0), against the previous run. watch: { added, removed, changed (default
+ * true), fields: [changed fields to watch, default all], minChangePct (numbers), direction: up | down,
+ * below: { field: limit }, above: { field: limit } } (an item crossing a limit). The first run only
+ * sets the starting point. Returns { items: [{ kind, key, name, field, from, to, pct, limit }], total }.
+ */
+export function watchChanges(watch, prevRows, rows, key) {
+  if (!watch || !Array.isArray(prevRows)) return { items: [], total: 0 };
+  const id = (r) => (key ? String(r[key] ?? '') : JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith('__')))));
+  const prev = new Map(prevRows.map((r) => [id(r), r]));
+  const cur = new Map(rows.map((r) => [id(r), r]));
+  const fields = Array.isArray(watch.fields) && watch.fields.length ? watch.fields : null;
+  const minPct = Number(watch.minChangePct) || 0;
+  const items = [];
+  if (watch.added !== false) for (const [k, r] of cur) if (!prev.has(k)) items.push({ kind: 'added', key: k, name: rowName(r, key), ...(fields ? { field: fields[0], value: r[fields[0]] } : {}) });
+  if (watch.removed !== false) for (const [k, r] of prev) if (!cur.has(k)) items.push({ kind: 'removed', key: k, name: rowName(r, key) });
+  if (watch.changed !== false && key) {
+    for (const [k, r] of cur) {
+      const p = prev.get(k);
+      if (!p) continue;
+      for (const f of fields || Object.keys(r).filter((x) => !x.startsWith('__') && x !== key)) {
+        const a = p[f];
+        const b = r[f];
+        if (JSON.stringify(a ?? null) === JSON.stringify(b ?? null)) continue;
+        let pct = null;
+        if (typeof a === 'number' && typeof b === 'number') {
+          if (a !== 0) pct = Math.round(((b - a) / Math.abs(a)) * 1000) / 10;
+          if (pct != null && Math.abs(pct) < minPct) continue;
+          if (watch.direction === 'down' && !(b < a)) continue;
+          if (watch.direction === 'up' && !(b > a)) continue;
+        }
+        items.push({ kind: 'changed', key: k, name: rowName(r, key), field: f, from: a ?? null, to: b ?? null, pct });
+      }
+    }
+  }
+  for (const [kind, limits] of [['below', watch.below], ['above', watch.above]]) {
+    for (const [f, limit] of Object.entries(limits || {})) {
+      for (const [k, r] of cur) {
+        const v = r[f];
+        if (typeof v !== 'number') continue;
+        const crosses = (x) => typeof x === 'number' && (kind === 'below' ? x < limit : x > limit);
+        const p = prev.get(k);
+        if (crosses(v) && !crosses(p?.[f])) items.push({ kind, key: k, name: rowName(r, key), field: f, to: v, from: p?.[f] ?? null, limit });
+      }
+    }
+  }
+  return { items: items.slice(0, 200), total: items.length };
+}
+
+/**
+ * A number field over the runs (0.8.0): per run count, min, average, max; and per item (by key) its
+ * values, the items that changed most first. field: default the first number field.
+ */
+export function trendOf(cwd, id, field, { key = null, top = 8, runs = 50 } = {}) {
+  const hist = readHistoryOf(cwd, id).slice(-Math.max(2, Math.min(200, runs)));
+  const points = [];
+  const series = new Map();
+  let numeric = [];
+  let f = field;
+  for (const h of hist) {
+    const run = readRun(cwd, id, h.runId);
+    if (!run) continue;
+    if (!numeric.length) numeric = [...new Set(run.rows.flatMap((r) => Object.entries(r).filter(([k, v]) => !k.startsWith('__') && typeof v === 'number').map(([k]) => k)))];
+    if (!f) f = numeric[0];
+    if (!f) { points.push({ runId: h.runId, at: h.at, count: run.rows.length }); continue; }
+    const vals = run.rows.map((r) => r[f]).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const sum = vals.reduce((a, b) => a + b, 0);
+    points.push({ runId: h.runId, at: h.at, count: run.rows.length, n: vals.length, min: vals.length ? Math.min(...vals) : null, max: vals.length ? Math.max(...vals) : null, avg: vals.length ? Math.round((sum / vals.length) * 100) / 100 : null });
+    const k = key || run.key;
+    if (k) {
+      for (const r of run.rows) {
+        const v = r[f];
+        if (typeof v !== 'number') continue;
+        const kk = String(r[k] ?? '');
+        const s = series.get(kk) || { key: kk, name: rowName(r, k), points: [] };
+        s.points.push({ at: h.at, v });
+        series.set(kk, s);
+      }
+    }
+  }
+  const ranked = [...series.values()]
+    .map((s) => { const vs = s.points.map((p) => p.v); return { ...s, spread: Math.max(...vs) - Math.min(...vs) }; })
+    .sort((a, b) => b.spread - a.spread || b.points.length - a.points.length)
+    .slice(0, Math.max(0, Math.min(30, top)));
+  return { field: f || null, numericFields: numeric, runs: points, series: ranked };
 }

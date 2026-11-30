@@ -6,7 +6,8 @@ import path from 'node:path';
 import { runFlow } from './runner/executor.mjs';
 import { detectInPage, extractInPage, normalizeSpec, typeRows } from './scrape/extract.mjs';
 import { runScraper } from './scrape/run.mjs';
-import { listScrapers, loadScraper, saveScraper, removeScraper, readHistoryOf, readRun, diffRows, toCsv, filterRows, keyField, slugOf, dataDir } from './scrape/store.mjs';
+import { listScrapers, loadScraper, saveScraper, removeScraper, readHistoryOf, readRun, diffRows, toCsv, filterRows, keyField, slugOf, dataDir, trendOf } from './scrape/store.mjs';
+import { readAlerts, sendAlert, scrapeAlert, changeLine, sentText } from './alerts/alerts.mjs';
 import { runContext, cleanOpts } from './env/runContext.mjs';
 import { rebaseUrl } from './env/environments.mjs';
 
@@ -26,6 +27,7 @@ const SPEC_PROPS = {
   checks: { type: 'object', description: 'Data checks (QA of the data): { minItems, required: [fields], unique: [fields], range: { field: { min, max } }, maxDrop: % fewer items than the last run (default 50) }. A failed check is a data-quality issue' },
   delayMs: { type: 'number', description: 'Wait between pages (default 1000 ms; robots.txt crawl-delay is honoured)' },
   respectRobots: { type: 'boolean', description: 'Follow robots.txt (default true). Only set false for a site the user owns or may crawl, after asking them' },
+  watch: { type: 'object', description: 'Changes to alert on (0.8.0), against the previous run: { added, removed, changed (default true), fields: [fields whose changes count, default all], minChangePct: ignore smaller number changes, direction: "up" | "down", below: { price: 500 }, above: { field: limit } (an item crossing a limit) }. Changes go to the alert channels (automation_alerts)' },
 };
 
 export const SCRAPE_TOOL_DEFS = [
@@ -60,6 +62,7 @@ export const SCRAPE_TOOL_DEFS = [
         role: { type: 'string', description: 'Sign in as this role first (automation_roles)' },
         device: { type: 'string', description: 'Read the phone / tablet version' },
         preview: { type: 'boolean', description: 'Only the first page, not saved: to check the selectors' },
+        alert: { type: 'boolean', description: 'Send watched changes and failed data checks to the alert channels (default true when channels are set up)' },
       },
       required: [],
     },
@@ -70,7 +73,9 @@ export const SCRAPE_TOOL_DEFS = [
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'show', 'history', 'diff', 'export', 'remove'], description: 'Default list' },
+        action: { type: 'string', enum: ['list', 'show', 'history', 'diff', 'trend', 'export', 'remove'], description: 'Default list. trend: a number field over the runs (min, average, max per run, and the items that changed most)' },
+        field: { type: 'string', description: 'trend: the number field (default the first one, e.g. price)' },
+        top: { type: 'number', description: 'trend: how many items to follow (default 8)' },
         scraper: { type: 'string' },
         runId: { type: 'string', description: 'show/export/diff: this run (default the latest)' },
         against: { type: 'string', description: 'diff: the older run (default the one before)' },
@@ -130,9 +135,9 @@ async function openFor(cwd, ctx, spec, params) {
     await session.close();
     throw e;
   }
-  // an environment given explicitly moves the scraper's URLs (your own app on staging, ...)
+  // an environment (given, or the scraper's own) moves the scraper's URLs (your own app on staging, ...)
   const moved = { ...spec };
-  if (params.env && rc.env?.baseUrl) {
+  if ((params.env || spec.env) && rc.env?.baseUrl) {
     if (moved.url) moved.url = rebaseUrl(moved.url, new URL(moved.url).origin, rc.env.baseUrl);
     if (moved.urls) moved.urls = moved.urls.map((u) => rebaseUrl(u, new URL(u).origin, rc.env.baseUrl));
   }
@@ -208,10 +213,19 @@ async function scrape(params, cwd, ctx) {
   const bad = run.checks.filter((c) => !c.ok);
   const d = run.diff;
   const iss = run.issues;
+  // watched changes and failed checks go to the alert channels
+  let sent = [];
+  if (params.alert !== false) {
+    const cfg = readAlerts(cwd);
+    if (cfg.channels.length) {
+      try { sent = await sendAlert(cwd, scrapeAlert(spec, run, { on: cfg.on })); } catch (e) { sent = [{ channel: '?', ok: false, error: e.message }]; }
+    }
+  }
+  const watched = run.watch?.items || [];
   return {
     ok: bad.length === 0,
-    text: `Scraped ${spec.name}${rc.label ? ` (${rc.label})` : ''}: ${run.rows.length} item(s) from ${run.pages.length} page(s) in ${(run.durationMs / 1000).toFixed(1)} s.${run.previousRunId ? ` Since the last run: ${d.added} new, ${d.removed} gone, ${d.changed} changed${d.changedRows.length ? ` (${d.changedRows.slice(0, 3).map((c) => `${c.key}: ${Object.entries(c.fields).map(([f, [a, b]]) => `${f} ${JSON.stringify(a)} → ${JSON.stringify(b)}`).join(', ')}`).join('; ')})` : ''}.` : ' First run.'}${run.skipped.length ? `\nSkipped (robots.txt): ${run.skipped.map((x) => x.url).join(', ')}` : ''}\nData checks: ${bad.length ? bad.map((c) => `✗ ${c.detail}`).join('; ') : `all ${run.checks.length} passed`}.${iss.opened.length || iss.reopened.length ? ` Issues: ${[...iss.opened, ...iss.reopened].join(', ')}.` : ''}${iss.closed.length ? ` Closed: ${iss.closed.join(', ')}.` : ''}\nSample:\n${run.rows.slice(0, 5).map((x) => JSON.stringify(stripMeta(x))).join('\n')}\n\nData: ${path.relative(cwd, dataDir(cwd, spec.id || slugOf(spec.name)))}/ (automation_scrape_data for history and export).`,
-    data: { runId: run.runId, scraper: run.scraper, count: run.rows.length, pages: run.pages, diff: { added: d.added, removed: d.removed, changed: d.changed, changedRows: d.changedRows.slice(0, 10) }, checks: run.checks, issues: iss, skipped: run.skipped, errors: run.errors, sample: run.rows.slice(0, 10).map(stripMeta), columns: columnsOf(run.rows) },
+    text: `Scraped ${spec.name}${rc.label ? ` (${rc.label})` : ''}: ${run.rows.length} item(s) from ${run.pages.length} page(s) in ${(run.durationMs / 1000).toFixed(1)} s.${run.previousRunId ? ` Since the last run: ${d.added} new, ${d.removed} gone, ${d.changed} changed${d.changedRows.length ? ` (${d.changedRows.slice(0, 3).map((c) => `${c.key}: ${Object.entries(c.fields).map(([f, [a, b]]) => `${f} ${JSON.stringify(a)} → ${JSON.stringify(b)}`).join(', ')}`).join('; ')})` : ''}.` : ' First run.'}${run.skipped.length ? `\nSkipped (robots.txt): ${run.skipped.map((x) => x.url).join(', ')}` : ''}\nData checks: ${bad.length ? bad.map((c) => `✗ ${c.detail}`).join('; ') : `all ${run.checks.length} passed`}.${iss.opened.length || iss.reopened.length ? ` Issues: ${[...iss.opened, ...iss.reopened].join(', ')}.` : ''}${iss.closed.length ? ` Closed: ${iss.closed.join(', ')}.` : ''}${watched.length ? `\nWatched changes (${run.watch.total}):\n${watched.slice(0, 10).map((c) => `• ${changeLine(c)}`).join('\n')}` : spec.watch && !run.previousRunId ? '\nWatching for changes from the next run on.' : ''}${sent.length ? `\n${sentText(sent)}` : ''}\nSample:\n${run.rows.slice(0, 5).map((x) => JSON.stringify(stripMeta(x))).join('\n')}\n\nData: ${path.relative(cwd, dataDir(cwd, spec.id || slugOf(spec.name)))}/ (automation_scrape_data for history and export).`,
+    data: { watch: run.watch, alerts: sent.length ? sent : undefined, runId: run.runId, scraper: run.scraper, count: run.rows.length, pages: run.pages, diff: { added: d.added, removed: d.removed, changed: d.changed, changedRows: d.changedRows.slice(0, 10) }, checks: run.checks, issues: iss, skipped: run.skipped, errors: run.errors, sample: run.rows.slice(0, 10).map(stripMeta), columns: columnsOf(run.rows) },
   };
 }
 
@@ -224,7 +238,7 @@ function data(params, cwd) {
     const all = listScrapers(cwd).map((s) => {
       const h = readHistoryOf(cwd, s.id);
       const last = h[h.length - 1];
-      return { id: s.id, name: s.name, url: s.url || s.urls?.[0] || null, flow: s.flow || null, runs: h.length, last: last || null, description: s.description || '' };
+      return { id: s.id, name: s.name, url: s.url || s.urls?.[0] || null, flow: s.flow || null, runs: h.length, last: last || null, description: s.description || '', watch: s.watch || null, role: s.role || null, env: s.env || null };
     });
     return { ok: true, text: all.length ? all.map((s) => `- ${s.name}: ${s.runs} run(s)${s.last ? `, last ${s.last.at} ${s.last.count} items (+${s.last.added} −${s.last.removed} ~${s.last.changed})${s.last.problems ? `, ${s.last.problems} failed check(s)` : ''}` : ''}`).join('\n') : 'No scrapers yet (automation_scrape_detect, then automation_scraper_save).', data: { scrapers: all } };
   }
@@ -237,6 +251,18 @@ function data(params, cwd) {
   if (action === 'history') {
     const h = readHistoryOf(cwd, spec.id);
     return { ok: true, text: h.length ? h.slice(-30).reverse().map((x) => `${x.at} ${x.runId}: ${x.count} items, +${x.added} −${x.removed} ~${x.changed}${x.problems ? `, ${x.problems} failed check(s)` : ''}`).join('\n') : 'No runs yet.', data: { history: h } };
+  }
+  if (action === 'trend') {
+    const t = trendOf(cwd, spec.id, params.field, { key: keyField(spec), top: params.top ?? 8 });
+    if (!t.runs.length) return { ok: false, text: `No runs of ${spec.name} yet.` };
+    if (!t.field) return { ok: false, text: `${spec.name} has no number field to follow (give fields a type: price, number or int).`, data: t };
+    const first = t.runs.find((r) => r.avg != null);
+    const last = [...t.runs].reverse().find((r) => r.avg != null);
+    return {
+      ok: true,
+      text: `${spec.name}, ${t.field} over ${t.runs.length} run(s): average ${first?.avg} → ${last?.avg}, lowest ${last?.min}, highest ${last?.max}.${t.series.length ? `\nChanged most:\n${t.series.slice(0, 5).map((x) => `• ${x.name}: ${x.points.map((p) => p.v).join(' → ')}`).join('\n')}` : ''}${t.numericFields.length > 1 ? `\nOther number fields: ${t.numericFields.filter((x) => x !== t.field).join(', ')}.` : ''}`,
+      data: t,
+    };
   }
   const run = readRun(cwd, spec.id, params.runId);
   if (!run) return { ok: false, text: `No run of ${spec.name}${params.runId ? ` with id ${params.runId}` : ''} yet.` };

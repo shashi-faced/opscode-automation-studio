@@ -18,6 +18,7 @@ import { recordRunIssues } from '../issues/tracker.mjs';
 import { scopeFor, resolveUploadFiles } from '../flow/frames.mjs';
 import { readVars, saveVars, extractFrom } from '../data/vars.mjs';
 import { requestPattern } from '../recorder/recorder.mjs';
+import { writeRunReport } from '../report/report.mjs';
 
 /**
  * Requests saved on a node while recording (POST/PUT/PATCH/DELETE after the action) must happen
@@ -79,6 +80,20 @@ async function checkStepResult(page, step, timeoutMs = 10000) {
 }
 
 /**
+ * A step with a retry fix runs again only when its action did not happen: the page is the same
+ * and the step sent nothing that changes data (so a Save is never sent twice).
+ */
+export function mayRetry(rawStep, act, err, beforeUrl, page, telemetry) {
+  const msg = String(err?.message || err || '');
+  if (/Expected the app to send|Server call failed|Missing value|Unsupported automation step/i.test(msg)) return false;
+  if (['email', 'scrape', 'extract', 'goto', 'navigate', 'dialog', 'decision'].includes(act)) return false;
+  const now = typeof page?.url === 'function' ? page.url() : null;
+  if (beforeUrl && now && !samePage(beforeUrl, now)) return false;
+  const sent = (telemetry?.networkCalls || []).some((c) => !['GET', 'HEAD', 'OPTIONS'].includes(String(c.method || 'GET').toUpperCase()));
+  return !sent;
+}
+
+/**
  * Executes an action on a Playwright locator
  */
 /**
@@ -89,18 +104,18 @@ async function executeLocatorAction(locator, act, step) {
   const real = typeof locator?.page === 'function' && typeof locator?.boundingBox === 'function';
   switch (act) {
     case 'hover':
-      await locator.hover({ timeout: 5000 });
+      await locator.hover({ timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'upload':
-      await locator.setInputFiles(step.uploadPaths || [], { timeout: 5000 });
+      await locator.setInputFiles(step.uploadPaths || [], { timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'click':
       if (real) await robustClick(locator.page(), locator);
-      else await locator.click({ timeout: 5000 });
+      else await locator.click({ timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'fill':
       if (real) await robustFill(locator, step.value);
-      else await locator.fill(String(step.value ?? ''), { timeout: 5000 });
+      else await locator.fill(String(step.value ?? ''), { timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'select':
       if (step.pickAnyOption && real) {
@@ -108,13 +123,13 @@ async function executeLocatorAction(locator, act, step) {
         if (!options.length) throw new Error('The list has no options to choose from');
         step.value = options[Math.floor((step.random ? step.random() : Math.random()) * options.length)];
       }
-      await locator.selectOption(String(step.value ?? ''), { timeout: 5000 });
+      await locator.selectOption(String(step.value ?? ''), { timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'check':
     case 'uncheck': {
       const want = act === 'check';
       if (!real) {
-        await (want ? locator.check({ timeout: 5000 }) : locator.uncheck({ timeout: 5000 }));
+        await (want ? locator.check({ timeout: Number(step.timeoutMs) || 5000 }) : locator.uncheck({ timeout: Number(step.timeoutMs) || 5000 }));
         break;
       }
       if ((await locator.isChecked()) !== want) await robustClick(locator.page(), locator);
@@ -123,11 +138,11 @@ async function executeLocatorAction(locator, act, step) {
     }
     case 'press':
       if (real) await robustPress(locator.page(), locator, step.key || 'Enter');
-      else await locator.press(step.key || 'Enter', { timeout: 5000 });
+      else await locator.press(step.key || 'Enter', { timeout: Number(step.timeoutMs) || 5000 });
       break;
     case 'assert':
     case 'assert_visible': {
-      const isVisible = await locator.isVisible({ timeout: 5000 });
+      const isVisible = await locator.isVisible({ timeout: Number(step.timeoutMs) || 5000 });
       if (!isVisible) {
         throw new Error(`Assertion failed: element "${step.description}" is not visible`);
       }
@@ -179,7 +194,10 @@ export async function runFlow(session, flowInput, options = {}) {
   }
 
   const steps = Array.isArray(flow.steps) ? flow.steps : [];
-  const resolver = new SelectorResolver({ defaultTimeout: options.timeout || 5000 });
+  const baseTimeout = options.timeout || 5000;
+  const resolver = new SelectorResolver({ defaultTimeout: baseTimeout });
+  // a flaky-step fix may retry a step whose action did not happen (see src/runner/flaky.mjs)
+  let retryState = { at: -1, n: 0, errors: [] };
 
   // Initialize CDP Flight Recorder Telemetry
   const recorder = new FlightRecorder(page, {
@@ -285,6 +303,14 @@ export async function runFlow(session, flowInput, options = {}) {
     lastStepStart = stepStartTime;
 
     recorder.setStep(stepIndex, { action: act, description: step.description });
+    // per-step fixes for flaky steps: a longer wait for the element, waiting for the page first
+    const stepTimeout = Number(rawStep.timeoutMs) > 0 ? Number(rawStep.timeoutMs) : baseTimeout;
+    resolver.defaultTimeout = stepTimeout;
+    if (retryState.at !== idx) retryState = { at: idx, n: 0, errors: [] };
+    if (rawStep.waitBefore && page && typeof page.waitForLoadState === 'function') {
+      if (Number(rawStep.waitBefore) > 0) await page.waitForTimeout(Math.min(30000, Number(rawStep.waitBefore))).catch(() => {});
+      else await page.waitForLoadState(rawStep.waitBefore === 'networkidle' ? 'networkidle' : 'load', { timeout: Math.max(stepTimeout, 10000) }).catch(() => {});
+    }
 
     const beforeUrl = typeof page?.url === 'function' ? page.url() : null;
     let stepError = null;
@@ -318,7 +344,7 @@ export async function runFlow(session, flowInput, options = {}) {
             }
             if (page) {
               await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-              await checkStepResult(page, step);
+              await checkStepResult(page, step, Number(rawStep.resultTimeoutMs) || 10000);
             }
           }
           break;
@@ -332,7 +358,7 @@ export async function runFlow(session, flowInput, options = {}) {
 
         case 'assert_text': {
           if (page) {
-            await page.getByText(String(step.value || '')).first().waitFor({ state: 'visible', timeout: options.timeout || 5000 })
+            await page.getByText(String(step.value || '')).first().waitFor({ state: 'visible', timeout: stepTimeout })
               .catch(() => { throw new Error(`Assertion failed: text "${step.value}" is not visible`); });
           }
           break;
@@ -340,7 +366,7 @@ export async function runFlow(session, flowInput, options = {}) {
 
         case 'assert_url': {
           if (page) {
-            const end = Date.now() + (options.timeout || 5000);
+            const end = Date.now() + (stepTimeout);
             while (!page.url().includes(String(step.value || ''))) {
               if (Date.now() > end) throw new Error(`Assertion failed: URL ${page.url()} does not contain "${step.value}"`);
               await page.waitForTimeout(150);
@@ -351,7 +377,7 @@ export async function runFlow(session, flowInput, options = {}) {
 
         case 'dialog': {
           // the previous action opened a dialog (answered by the handler above)
-          const end = Date.now() + (options.timeout || 5000);
+          const end = Date.now() + (stepTimeout);
           while (!dialogSeen && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
           if (!dialogSeen) throw new Error(`Expected a browser dialog${rawStep.message ? ` ("${String(rawStep.message).slice(0, 60)}")` : ''}, but none appeared`);
           layerUsed = `DIALOG:${step.accept === false ? 'dismissed' : 'accepted'}`;
@@ -364,7 +390,7 @@ export async function runFlow(session, flowInput, options = {}) {
           const scope = step.frame ? await scopeFor(page, step.frame) : page;
           let text;
           if (step.selectorSet && Object.values(step.selectorSet).some((v) => typeof v === 'string' && v)) {
-            const res = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
+            const res = await resolver.resolve(scope, step.selectorSet, step.description || rawStep.label || '', step, resolveOpts(rawStep.id));
             text = await res.locator.innerText({ timeout: 5000 });
           } else {
             text = await scope.locator('body').innerText({ timeout: 5000 });
@@ -379,7 +405,7 @@ export async function runFlow(session, flowInput, options = {}) {
         case 'drag': {
           if (!page) break;
           const scope = step.frame ? await scopeFor(page, step.frame) : page;
-          const from = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
+          const from = await resolver.resolve(scope, step.selectorSet, step.description || rawStep.label || '', step, resolveOpts(rawStep.id));
           const to = await resolver.resolve(scope, step.to, `drop target of ${step.description}`, {});
           await from.locator.dragTo(to.locator, { timeout: 5000 });
           layerUsed = from.layerUsed;
@@ -404,7 +430,7 @@ export async function runFlow(session, flowInput, options = {}) {
             if (up.created.length) layerUsed = `placeholder files: ${up.created.join(', ')}`;
           }
           try {
-            const res = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
+            const res = await resolver.resolve(scope, step.selectorSet, step.description || rawStep.label || '', step, resolveOpts(rawStep.id));
             layerUsed = res.layerUsed;
             healed = res.healed;
             healedStrategy = res.strategy || '';
@@ -448,7 +474,7 @@ export async function runFlow(session, flowInput, options = {}) {
               }
 
               try {
-                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
+                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description || rawStep.label || '', step, resolveOpts(rawStep.id));
                 await executeLocatorAction(retryRes.locator, act, step);
                 healed = true;
                 healedStrategy = 'BACKOFF_RETRY';
@@ -500,7 +526,7 @@ export async function runFlow(session, flowInput, options = {}) {
                 await page.waitForTimeout(500);
 
                 // Retry original locator resolution
-                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description, step, resolveOpts(rawStep.id));
+                const retryRes = await resolver.resolve(scope, step.selectorSet, step.description || rawStep.label || '', step, resolveOpts(rawStep.id));
                 await executeLocatorAction(retryRes.locator, act, step);
                 healed = true;
                 healedStrategy = 'DISMISS_OVERLAY';
@@ -600,7 +626,7 @@ export async function runFlow(session, flowInput, options = {}) {
 
       if (RESULT_CHECK_ACTIONS.has(act) && act !== 'goto' && act !== 'navigate') {
         await page?.waitForLoadState?.('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        await checkStepResult(page, step);
+        await checkStepResult(page, step, Number(rawStep.resultTimeoutMs) || 10000);
       }
       // the server calls this action made when recorded must happen again and succeed
       if (page && options.checkRequests !== false && Array.isArray(rawStep.requests) && rawStep.requests.length) {
@@ -624,6 +650,15 @@ export async function runFlow(session, flowInput, options = {}) {
       try {
         checkInfo = await checker.afterStep(page, rawStep, { changedPage: changedPage(rawStep, act, beforeUrl, typeof page?.url === 'function' ? page.url() : null), durationMs });
       } catch {}
+      // a small picture of every step, for the run report (src/report/report.mjs)
+      let shot;
+      if (page && options.stepShots !== false && typeof page.screenshot === 'function') {
+        try {
+          const f = path.join(stepsDir, `step-${stepIndex}.jpg`);
+          await page.screenshot({ path: f, type: 'jpeg', quality: 55, timeout: 5000 });
+          shot = path.relative(runDir, f);
+        } catch {}
+      }
       // a healed step with a new target: keep it as a suggestion (or write it, healing "auto")
       if (healed && healingDetails && (healingDetails.selectorSet || healingDetails.healedSelector)) {
         try {
@@ -654,6 +689,9 @@ export async function runFlow(session, flowInput, options = {}) {
         visual: checkInfo.visual,
         slow: checkInfo.slow,
         value: act === 'extract' || act === 'email' ? step.value : undefined,
+        shot,
+        retries: retryState.n || undefined,
+        retryErrors: retryState.n ? retryState.errors : undefined,
         networkCalls: stepTelemetry.networkCalls,
         consoleErrors: stepTelemetry.consoleErrors,
       };
@@ -680,6 +718,15 @@ export async function runFlow(session, flowInput, options = {}) {
         });
       }
     } catch (err) {
+      // a flaky-step fix: try again when the action did not happen (same page, nothing sent)
+      if (rawStep.retry && retryState.n < Math.min(5, Number(rawStep.retry.times) || 0) && mayRetry(rawStep, act, err, beforeUrl, page, recorder.getStepTelemetry(stepIndex))) {
+        retryState.n++;
+        retryState.errors.push(String(err.message || err).split('\n')[0].slice(0, 200));
+        await new Promise((r) => setTimeout(r, Math.min(10000, Number(rawStep.retry.delayMs) || 700)));
+        idx--;
+        pathTaken.pop();
+        continue;
+      }
       failedCount++;
       stepError = err.message;
       const durationMs = Date.now() - stepStartTime;
@@ -749,6 +796,7 @@ export async function runFlow(session, flowInput, options = {}) {
         durationMs,
         layerUsed,
         failureScreenshot,
+        retries: retryState.n || undefined,
         aiDiagnosis: aiDiagnosis || undefined,
         networkCalls: stepTelemetry.networkCalls,
         consoleErrors: stepTelemetry.consoleErrors,
@@ -851,6 +899,11 @@ export async function runFlow(session, flowInput, options = {}) {
     // what the checks found (screenshots, accessibility, speed) counts as the run's issues too
     const ci = runSummary.checkIssues || {};
     if (runSummary.issues && !runSummary.issues.error) for (const k of ['opened', 'reopened', 'updated', 'closed']) runSummary.issues[k] = [...new Set([...(runSummary.issues[k] || []), ...(ci[k] || [])])];
+  }
+
+  // the run's report (report.html in the run folder; src/report/report.mjs)
+  if (options.report !== false) {
+    try { runSummary.report = writeRunReport(cwd, runSummary).file; } catch {}
   }
 
   // Persist run-summary.json and latest-run.json

@@ -18,6 +18,10 @@ import { runContext, cleanOpts } from './env/runContext.mjs';
 import { cutAfter } from './flow/edit.mjs';
 import { STUDIO_TOOL_DEFS, STUDIO_TOOL_NAMES, runStudioTool } from './studioTools.mjs';
 import { QA_TOOL_DEFS, QA_TOOL_NAMES, runQaTool } from './qaTools.mjs';
+import { OPS_TOOL_DEFS, OPS_TOOL_NAMES, runOpsTool, runAlert } from './opsTools.mjs';
+import { readAlerts, sendAlert, sentText } from './alerts/alerts.mjs';
+import { writeBatchReport } from './report/report.mjs';
+import { batchFile } from './graph/project.mjs';
 import { SCRAPE_TOOL_DEFS, SCRAPE_TOOL_NAMES, runScrapeTool } from './scrapeTools.mjs';
 import {
   loadProject,
@@ -159,6 +163,7 @@ export const TOOL_DEFS = [
         a11y: { description: 'Accessibility check (axe) of every page the run reaches: true (serious and critical problems become issues) or "all" (every problem)' },
         device: { type: 'string', description: 'Run as a phone or tablet: "phone", "tablet", "iPhone 14", "Pixel 7", "iPad Mini", ... (default desktop)' },
         browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (default chromium, Opscode\'s browser). firefox and webkit need Playwright\'s builds installed' },
+        alert: { type: 'boolean', description: 'Send the result to the alert channels (automation_alerts) like a batch run does (default false)' },
       },
       required: ['flow'],
     },
@@ -331,6 +336,10 @@ export const TOOL_DEFS = [
         a11y: { description: 'Accessibility check of every page (see automation_flow_run)' },
         device: { type: 'string', description: 'Phone / tablet (see automation_flow_run)' },
         browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (see automation_flow_run)' },
+        parallel: { type: 'number', description: 'Run up to this many flows at the same time (default 1, at most 8): flows whose prerequisites are done start together, each in a browser of its own (headless, own sign-in) besides Opscode\'s browser' },
+        title: { type: 'string', description: 'Name of this run in the report and alerts (e.g. "Nightly regression")' },
+        report: { type: 'boolean', description: 'Write a shareable HTML report of the batch (default true)' },
+        alert: { type: 'boolean', description: 'Send the result to the alert channels (default true when channels are set up; see automation_alerts)' },
       },
       required: [],
     },
@@ -353,6 +362,7 @@ export const TOOL_DEFS = [
   ...MORE_TOOL_DEFS,
   ...STUDIO_TOOL_DEFS,
   ...QA_TOOL_DEFS,
+  ...OPS_TOOL_DEFS,
   ...SCRAPE_TOOL_DEFS,
 ];
 
@@ -438,6 +448,9 @@ export async function runTool(name, params = {}, context = {}) {
   }
   if (SCRAPE_TOOL_NAMES.has(name)) {
     return runScrapeTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
+  }
+  if (OPS_TOOL_NAMES.has(name)) {
+    return runOpsTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
   }
   if (QA_TOOL_NAMES.has(name)) {
     return runQaTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
@@ -747,9 +760,15 @@ export async function runTool(name, params = {}, context = {}) {
         // Keep the result line small (the app keeps 64 KB of output): drop per-step network logs.
         res.results = res.results.map(({ networkCalls, consoleErrors, ...r }) => ({ ...r, networkCallCount: (networkCalls || []).length, consoleErrorCount: (consoleErrors || []).length }));
 
+        let alertLine = '';
+        if (params.alert && readAlerts(cwd).channels.length) {
+          const failed = res.results.find((x) => x.status === 'failed');
+          const one = { totalFlows: 1, env: res.env, role: res.role, results: [{ flowName: res.flowName, status: res.ok ? 'pass' : 'fail', runId: res.runId, issues: res.issues, failedStep: failed ? { label: failed.label || failed.description, error: String(failed.error || '').split('\n')[0] } : undefined }] };
+          try { alertLine = sentText(await sendAlert(cwd, runAlert(cwd, one, { title: res.flowName, on: readAlerts(cwd).on, report: res.report }))); } catch (e) { alertLine = `Alert not sent: ${e.message}`; }
+        }
         return {
           ok: res.ok,
-          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
+          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
           data: res,
         };
       } finally {
@@ -1022,12 +1041,31 @@ export async function runTool(name, params = {}, context = {}) {
         headless: params.headless ?? false,
         onProgress: context.onProgress,
         dataMode: params.data === 'recorded' ? 'recorded' : 'fresh',
-        envParams: { env: params.env, role: params.role, healing: params.healing },
+        envParams: { env: params.env, role: params.role, healing: params.healing, visual: params.visual, a11y: params.a11y, device: params.device, browser: params.browser },
+        parallel: params.parallel,
         resolveFlowPath,
       });
+      if (!res.batchId) return { ok: res.ok, text: res.summary, data: res };
+      res.title = params.title || 'Test run';
+      const extra = [];
+      if (params.report !== false) {
+        try {
+          res.report = writeBatchReport(cwd, res, { share: true, title: res.title }).file;
+          extra.push(`Report: ${res.report}`);
+        } catch (e) { extra.push(`Report not written: ${e.message}`); }
+      }
+      if (params.alert !== false && readAlerts(cwd).channels.length) {
+        try {
+          const a = runAlert(cwd, res, { title: res.title, on: readAlerts(cwd).on, report: res.report });
+          res.alerts = a ? await sendAlert(cwd, a) : [];
+          if (res.alerts.length) extra.push(sentText(res.alerts));
+        } catch (e) { extra.push(`Alert not sent: ${e.message}`); }
+      }
+      try { fs.writeFileSync(batchFile(cwd, res.batchId), JSON.stringify(res, null, 2), 'utf8'); } catch {}
+      const failedLines = res.results.filter((r) => r.status === 'fail').map((r) => `  ✗ ${r.flowName}${r.failedStep ? `: "${r.failedStep.label}" ${r.failedStep.error}` : ''}`);
       return {
         ok: res.ok,
-        text: res.summary,
+        text: [res.summary, res.poolError, ...failedLines, ...extra].filter(Boolean).join('\n'),
         data: res,
       };
     }

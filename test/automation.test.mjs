@@ -303,7 +303,7 @@ test('5. Automation Studio Doctor', async () => {
 });
 
 test('6. Tool Definitions & CLI Tool Runner', async (t) => {
-  await t.test('TOOL_DEFS defines all 43 tools with valid parameters', () => {
+  await t.test('TOOL_DEFS defines all 47 tools with valid parameters', () => {
     const expected = [
       'automation_record_start',
       'automation_record_stop',
@@ -348,6 +348,10 @@ test('6. Tool Definitions & CLI Tool Runner', async (t) => {
       'automation_scraper_save',
       'automation_scrape',
       'automation_scrape_data',
+      'automation_flaky',
+      'automation_affected',
+      'automation_report',
+      'automation_alerts',
     ];
     const names = TOOL_DEFS.map(t => t.name);
     assert.deepEqual(names.sort(), expected.sort());

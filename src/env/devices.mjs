@@ -7,7 +7,7 @@
 // builds (npx playwright install firefox webkit); they are not downloaded here.
 import fs from 'node:fs';
 import { chromium, firefox, webkit, devices } from 'playwright-core';
-import { getBrowserSession, closeSession } from '../cdp/session.mjs';
+import { getBrowserSession, closeSession, findSystemBrowserExecutable } from '../cdp/session.mjs';
 
 export const DEVICE_ALIASES = {
   phone: 'Pixel 7',
@@ -108,6 +108,35 @@ export async function openRunSession({ url, headless = false, device = null, bro
       if (restore) await restore();
       if (!session.isCdp) await closeSession(session);
     },
+  };
+}
+
+/**
+ * Extra browsers for parallel runs (0.8.0): one headless browser, and a context of its own (its own
+ * cookies and sign-ins) for each worker. open() gives a session like openRunSession's.
+ */
+export async function openWorkerPool({ device = null, browser = null } = {}) {
+  const engine = String(browser || 'chromium').toLowerCase();
+  if (!ENGINES[engine]) throw new Error(`Unknown browser "${browser}". Use chromium, firefox or webkit.`);
+  const spec = deviceSpec(device);
+  let b;
+  if (engine === 'chromium') {
+    const exe = findSystemBrowserExecutable();
+    b = await chromium.launch({ headless: true, ...(exe ? { executablePath: exe } : {}), args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  } else {
+    if (!engineInstalled(engine)) throw new Error(engineMissingText(engine));
+    b = await ENGINES[engine].launch({ headless: true });
+  }
+  const { name, defaultBrowserType, ...ctxOpts } = spec || {};
+  if (engine === 'firefox') delete ctxOpts.isMobile;
+  return {
+    engine,
+    async open() {
+      const context = await b.newContext(spec ? ctxOpts : { viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      return { browser: b, context, page, mode: 'worker', isCdp: false, engine, device: spec?.name || null, close: () => context.close().catch(() => {}) };
+    },
+    close: () => b.close().catch(() => {}),
   };
 }
 
