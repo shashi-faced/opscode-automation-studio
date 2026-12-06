@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runTool, TOOL_DEFS } from '../src/tools.mjs';
 import { runRecorderDaemon } from '../src/recorder/recorder.mjs';
+import { runCi } from '../src/ci/ci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -44,6 +45,9 @@ Commands:
   graph                        Retrieve project automation graph hierarchy
   match '<intent>'             Fuzzy match user prompt to saved test flows
   batch [--feature=<id>]       Batch run all flows or flows in feature
+  ci [--base origin/main | --all] [--parallel 3] [--env name | --base-url URL] [--out automation-ci] [--fail-on fail|never]
+                               Pull-request check: run the flows a change affects (or all), write
+                               summary.md, result.json and report.html; exit 1 when a flow fails
   recorder-daemon              (internal) background recorder started by automation_record_start
   inbox-daemon [--port 1025]   (internal) test inbox (SMTP) started by automation_inbox`;
 
@@ -147,6 +151,24 @@ async function main() {
           continueOnError: !!flags.continue,
         }, { cwd: flags.cwd || process.cwd(), onProgress: progress });
         return done(r, r.ok ? 0 : 1);
+      }
+
+      case 'ci': {
+        const cwd = path.resolve(flags.cwd || process.cwd());
+        const r = await runCi(cwd, {
+          base: typeof flags.base === 'string' ? flags.base : undefined,
+          head: typeof flags.head === 'string' ? flags.head : undefined,
+          all: !!flags.all,
+          parallel: flags.parallel ? Number(flags.parallel) : undefined,
+          env: typeof flags.env === 'string' ? flags.env : undefined,
+          baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
+          out: typeof flags.out === 'string' ? flags.out : undefined,
+          failOn: typeof flags['fail-on'] === 'string' ? flags['fail-on'] : undefined,
+          repo: typeof flags.repo === 'string' ? flags.repo : undefined,
+          reason: flags.all ? 'scheduled or manual run' : undefined,
+        }, { runTool: (n, p) => runTool(n, p, { cwd, onProgress: progress }) });
+        if (!quiet) process.stdout.write(`${r.summary}\n`);
+        return done({ ok: r.ok, summaryFile: r.summaryFile, resultFile: r.resultFile, report: r.report }, r.exitCode);
       }
 
       case 'diff': {

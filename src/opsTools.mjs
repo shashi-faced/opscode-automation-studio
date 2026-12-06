@@ -7,6 +7,12 @@ import { readChange, affectedFlows } from './impact/affected.mjs';
 import { writeRunReport, writeBatchReport, readRun } from './report/report.mjs';
 import { readBatch } from './graph/project.mjs';
 import { readAlerts, saveAlerts, setChannel, removeChannel, channelLine, sendAlert, sentText, DEFAULT_ON, runAlert } from './alerts/alerts.mjs';
+import { execFileSync } from 'node:child_process';
+import { runFaultTests, flowCalls, kindsFor, faultLine, readFaultResults, FAULT_KINDS } from './faults/faults.mjs';
+import { buildCoverage, coverageFile } from './coverage/coverage.mjs';
+import { readCiConfig, saveCiConfig, workflowYaml, workflowFile, runCi, CI_DEFAULTS } from './ci/ci.mjs';
+import { readSecrets } from './flow/secrets.mjs';
+import { getRecordingStatus } from './recorder/recorder.mjs';
 
 export const OPS_TOOL_DEFS = [
   {
@@ -74,6 +80,57 @@ export const OPS_TOOL_DEFS = [
       required: [],
     },
   },
+  {
+    name: 'automation_faults',
+    description: 'Broken-server tests: replay a flow while one of its API calls fails (server error 500, no connection, signed out 401), is slow, or comes back empty, and check what the user sees. Good: a clear message (or a loading sign while slow, an empty state). Bad: the page goes on as if it worked, a blank or crashed page, an endless spinner, or nothing at all; those become error-handling issues. Without calls, every recorded call of the flow is tried (writes: error, offline, slow; reads: error, empty). One replay per call and kind.',
+    parameters: {
+      type: 'object',
+      properties: {
+        flow: { type: 'string', description: 'The flow (id or name)' },
+        calls: { type: 'array', items: { type: 'string' }, description: 'Only these calls, e.g. ["POST /api/orders"] (automation_faults with list: true shows them)' },
+        kinds: { type: 'array', items: { type: 'string', enum: ['error', 'offline', 'unauthorized', 'slow', 'empty'] }, description: 'What goes wrong (default per call: writes error, offline, slow; reads error, empty)' },
+        delayMs: { type: 'number', description: 'slow: how long the answer takes (default 4000)' },
+        list: { type: 'boolean', description: 'Only list the calls and the last results, run nothing' },
+        env: { type: 'string' }, role: { type: 'string' }, healing: { type: 'string' }, headless: { type: 'boolean' },
+      },
+      required: ['flow'],
+    },
+  },
+  {
+    name: 'automation_coverage',
+    description: 'Coverage map: every page and API call of the app and which flows test them. The app\'s pages and calls come from its code (repo: routes of React Router, Vue, Angular, Next.js, Express, Fastify, Flask, FastAPI, Django, Spring, Rails), from exploring it (explore: a URL, or the last automation_explore), from the flows, the runs and API tests. Pages are checked (a flow checks something there), visited, or not tested; calls are checked (verified on replay or by an API test), called, or not tested. Saved in automation/coverage.json.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'The app\'s code folder to read routes from (default: the workspace, if it has code)' },
+        explore: { type: 'string', description: 'Explore the app from this URL first (pages linked from it)' },
+        maxPages: { type: 'number', description: 'explore: at most this many pages (default 30)' },
+        area: { type: 'string', description: 'Only routes of this area (first part of the path, e.g. orders)' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'automation_ci',
+    description: 'Checks on every pull request (GitHub Actions). setup writes .github/workflows/automation-studio.yml in the app\'s repository (and automation/ci.json): on each pull request it runs only the flows the change affects (every flow at night), headless in Chrome, posts the result as a comment and a pass/fail check, and keeps the report as a download. show: the settings and the workflow file. preview: run here what the job would run for the current branch (against base) and show the comment it would post. The user commits and pushes the files; secrets go into the repository secret AUTOMATION_SECRETS (the JSON of automation/.secrets.json).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['setup', 'show', 'preview'], description: 'Default show' },
+        repo: { type: 'string', description: 'setup: the app\'s repository folder (default: the git repository of the workspace)' },
+        parallel: { type: 'number', description: 'Flows at once in CI (default 3)' },
+        env: { type: 'string', description: 'Environment to test in CI (e.g. a staging server)' },
+        baseUrl: { type: 'string', description: 'Or the address of the app in the job (e.g. http://localhost:3000 with start)' },
+        start: { type: 'string', description: 'Command that starts the app in the job, e.g. "npm ci && npm run build && npm start"' },
+        waitFor: { type: 'string', description: 'URL that answers once the app is up, e.g. http://localhost:3000' },
+        nightly: { type: 'string', description: 'Cron of the nightly run of every flow (default "0 2 * * *"; "" for none)' },
+        failOn: { type: 'string', enum: ['fail', 'never'], description: 'Fail the check when a flow fails (default) or never' },
+        agentRef: { type: 'string', description: 'Branch or tag of Automation Studio the job installs (default main)' },
+        base: { type: 'string', description: 'preview: compare with this branch (default origin/main, main)' },
+      },
+      required: [],
+    },
+  },
 ];
 
 export const OPS_TOOL_NAMES = new Set(OPS_TOOL_DEFS.map((t) => t.name));
@@ -85,6 +142,9 @@ export async function runOpsTool(name, params, cwd, ctx) {
       case 'automation_affected': return affected(params, cwd, ctx);
       case 'automation_report': return report(params, cwd, ctx);
       case 'automation_alerts': return alerts(params, cwd);
+      case 'automation_faults': return faults(params, cwd, ctx);
+      case 'automation_coverage': return coverage(params, cwd, ctx);
+      case 'automation_ci': return ci(params, cwd, ctx);
       default: return { ok: false, text: `Unknown tool "${name}".` };
     }
   } catch (e) {
@@ -198,6 +258,101 @@ async function alerts(params, cwd) {
     text: cfg.channels.length ? `Channels:\n${cfg.channels.map((c) => `• ${channelLine(c)}`).join('\n')}\nOn: ${Object.entries(cfg.on).filter(([, v]) => v).map(([k]) => k).join(', ')}${log.length ? `\nLast: ${log[log.length - 1].at} ${log[log.length - 1].title}` : ''}` : 'No alert channels yet. Add one: automation_alerts { action: "set", channel: { id: "team", type: "slack", url } } (the user can paste the webhook in the Alerts panel instead of the chat).',
     data: { ...cfg, log: log.slice(-20).reverse() },
   };
+}
+
+// ---- 0.9.0 ----------------------------------------------------------------------------------------
+
+async function faults(params, cwd, ctx) {
+  const fp = ctx.resolveFlowPath(cwd, params.flow);
+  if (!fp) return { ok: false, text: `Flow not found: ${params.flow}` };
+  const flow = JSON.parse(fs.readFileSync(fp, 'utf8'));
+  const calls = flowCalls(flow);
+  if (!calls.length) return { ok: false, text: `${flow.name} has no recorded API calls (flows recorded before 0.6.0 need recording again, or the pages make no calls).`, data: { calls } };
+  if (params.list) {
+    const last = readFaultResults(cwd, flow.id || flow.name);
+    return { ok: true, text: `${flow.name} makes ${calls.length} call(s):\n${calls.map((c) => `• ${c.method} ${c.pattern} (step ${c.nodeId}: ${c.label}) → tries ${kindsFor(c, params.kinds).join(', ')}`).join('\n')}${last ? `\n\nLast test (${last.at}):\n${last.results.map(faultLine).join('\n')}` : ''}`, data: { calls, last } };
+  }
+  const rec = await getRecordingStatus();
+  if (rec.isRecording && rec.alive) return { ok: false, text: `A recording ("${rec.flowName}") is running; stop it first (automation_record_stop).` };
+  const bad = (params.kinds || []).filter((k) => !FAULT_KINDS.includes(k));
+  if (bad.length) return { ok: false, text: `Unknown kind(s): ${bad.join(', ')}. Use ${FAULT_KINDS.join(', ')}.` };
+  const r = await runFaultTests(cwd, fp, params, { resolveFlowPath: ctx.resolveFlowPath, onProgress: ctx.onProgress });
+  if (!r.results.length) return { ok: false, text: params.calls?.length ? `None of ${params.calls.join(', ')} is a call of ${flow.name}. Its calls: ${calls.map((c) => `${c.method} ${c.pattern}`).join(', ')}.` : 'Nothing was tested.' };
+  const tested = r.results.filter((x) => x.verdict !== 'not-called');
+  const problems = tested.filter((x) => !x.ok);
+  const iss = r.issues;
+  return {
+    ok: problems.length === 0,
+    text: `Broken-server tests of ${flow.name}: ${tested.length} tried, ${problems.length ? `${problems.length} problem(s)` : 'all handled'}.\n${r.results.map(faultLine).join('\n')}${iss.opened.length || iss.reopened.length ? `\nIssues: ${[...iss.opened, ...iss.reopened].join(', ')}.` : ''}${iss.closed.length ? ` Closed: ${iss.closed.join(', ')}.` : ''}\nPictures of what the page showed: automation/runs/<run>/faults/.`,
+    data: { flowId: r.flowId, results: r.results, issues: iss, calls: r.calls },
+  };
+}
+
+async function coverage(params, cwd, ctx) {
+  let explored = null;
+  if (params.explore) {
+    const ex = await ctx.runTool('automation_explore', { url: params.explore, maxPages: params.maxPages || 30 });
+    if (!ex.ok) return ex;
+    explored = ex.data?.pages?.length || 0;
+  }
+  const repo = params.repo ? path.resolve(cwd, String(params.repo).replace(/^~(?=\/|$)/, process.env.HOME || '~')) : hasCode(cwd) ? cwd : null;
+  if (params.repo && !fs.existsSync(repo)) return { ok: false, text: `No folder ${params.repo}.` };
+  const map = buildCoverage(cwd, { repo, resolveFlowPath: ctx.resolveFlowPath });
+  try { fs.writeFileSync(coverageFile(cwd), JSON.stringify(map, null, 2), 'utf8'); } catch {}
+  const area = params.area ? String(params.area).toLowerCase() : null;
+  const inArea = (x) => !area || x.route.split('/').filter((s) => s && s !== 'api')[0] === area;
+  const s = map.summary;
+  const untested = [...map.pages.filter((p) => p.level === 'none' && inArea(p)).map((p) => `page ${p.route}${p.title ? ` "${p.title}"` : ''}${p.file ? ` (${p.file})` : ''}`), ...map.apis.filter((a) => a.level === 'none' && inArea(a)).map((a) => `call ${a.method || 'ANY'} ${a.route}${a.file ? ` (${a.file})` : ''}`)];
+  const thin = map.apis.filter((a) => a.level === 'called' && inArea(a)).map((a) => `${a.method || 'ANY'} ${a.route}`);
+  const noInventory = !map.sources.code && !map.sources.explored;
+  return {
+    ok: true,
+    text: `Coverage: pages ${s.pages.checked + s.pages.visited}/${s.pages.total} tested (${s.pages.percent}%: ${s.pages.checked} checked, ${s.pages.visited} only visited); API calls ${s.apis.checked + s.apis.called}/${s.apis.total} (${s.apis.percent}%: ${s.apis.checked} checked, ${s.apis.called} only called).${repo ? ` Read ${map.codeFiles} code file(s): ${map.sources.code} route(s).` : ''}${explored != null ? ` Explored ${explored} page(s).` : ''}${noInventory ? '\nOnly what the flows and runs know is listed: give repo (the app\'s code) or explore (its URL) to find the pages and calls no flow tests.' : ''}\n${map.areas.slice(0, 8).map((a) => `• ${a.area}: pages ${a.pages.covered}/${a.pages.total}, calls ${a.apis.covered}/${a.apis.total}`).join('\n')}${untested.length ? `\n\nNot tested (${untested.length}):\n${untested.slice(0, 25).map((x) => `• ${x}`).join('\n')}${untested.length > 25 ? `\n… and ${untested.length - 25} more (automation/coverage.json)` : ''}` : ''}${thin.length ? `\n\nCalled but not checked (no server check or API test): ${thin.slice(0, 10).join(', ')}` : ''}`,
+    data: map,
+  };
+}
+
+function hasCode(dir) {
+  return ['package.json', 'src', 'app', 'pages', 'requirements.txt', 'pyproject.toml', 'manage.py', 'pom.xml', 'build.gradle', 'Gemfile', 'go.mod', 'composer.json'].some((f) => fs.existsSync(path.join(dir, f)));
+}
+
+function gitRoot(dir) {
+  try { return execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; }
+}
+
+async function ci(params, cwd, ctx) {
+  const action = params.action || 'show';
+  const pick = Object.fromEntries(Object.keys(CI_DEFAULTS).filter((k) => params[k] !== undefined).map((k) => [k, params[k]]));
+  if (action === 'setup') {
+    const repoDir = params.repo ? path.resolve(cwd, String(params.repo).replace(/^~(?=\/|$)/, process.env.HOME || '~')) : cwd;
+    const root = gitRoot(repoDir);
+    if (!root) return { ok: false, text: `${repoDir} is not a git repository. Give repo: the folder of the app's repository (where .github/ goes).` };
+    const rel = path.relative(root, cwd);
+    if (rel.startsWith('..')) return { ok: false, text: `The automation workspace (${cwd}) is not inside that repository (${root}); the job could not find the flows. Keep automation/ in the app's repository.` };
+    const cfg = saveCiConfig(cwd, { ...readCiConfig(cwd), ...pick, workspace: rel || '.' });
+    if (cfg.start && !cfg.baseUrl && !cfg.env) return { ok: false, text: 'With "start", give baseUrl too (the address the started app answers on, e.g. http://localhost:3000).' };
+    const yml = workflowYaml(cfg);
+    const file = workflowFile(root);
+    const existed = fs.existsSync(file);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, yml, 'utf8');
+    const keys = Object.keys(readSecrets(cwd));
+    const where = cfg.baseUrl ? `on ${cfg.baseUrl}${cfg.start ? ' (started in the job)' : ''}` : cfg.env ? `on the "${cfg.env}" environment` : 'on the addresses the flows were recorded on (they must be reachable from GitHub)';
+    return {
+      ok: true,
+      text: `${existed ? 'Updated' : 'Wrote'} ${path.relative(cwd, file) || file} and automation/ci.json. On every pull request the job runs the flows the change affects ${where}, ${cfg.parallel} at a time${cfg.nightly ? `, and every flow on the schedule "${cfg.nightly}"` : ''}; it comments the result and ${cfg.failOn === 'never' ? 'never fails the check' : 'fails the check when a flow fails'}.\nNext (the user does these):\n1. Commit and push .github/workflows/automation-studio.yml, automation/ci.json and automation/ (flows).\n2. ${keys.length ? `In GitHub: Settings → Secrets and variables → Actions → New repository secret AUTOMATION_SECRETS = the JSON of automation/.secrets.json (keys: ${keys.join(', ')}).` : 'No secrets are needed now (automation/.secrets.json is empty).'}\n3. If the Automation Studio repository is private, add a secret AUTOMATION_STUDIO_TOKEN (a token that can read it).\nautomation_ci { action: "preview" } shows here what a pull request from this branch would get.`,
+      data: { file: path.relative(cwd, file), root, config: cfg, yaml: yml, secrets: keys },
+    };
+  }
+  if (action === 'preview') {
+    const r = await runCi(cwd, { base: params.base, out: path.join('automation', 'ci-preview'), headless: params.headless ?? true }, { runTool: ctx.runTool, resolveFlowPath: ctx.resolveFlowPath });
+    return { ok: r.ok, text: `What a pull request from this branch would get (files in automation/ci-preview/):\n\n${r.summary}`, data: { ...r, result: undefined, batch: r.result.batch ? { ok: r.result.batch.ok, passedFlows: r.result.batch.passedFlows, totalFlows: r.result.batch.totalFlows, report: r.result.batch.report } : null, affected: r.result.affected } };
+  }
+  const cfg = readCiConfig(cwd);
+  const root = gitRoot(cwd);
+  const file = root ? workflowFile(root) : null;
+  const has = file && fs.existsSync(file);
+  return { ok: true, text: `${has ? `Pull-request checks are set up: ${path.relative(cwd, file)}.` : 'No pull-request checks yet (automation_ci { action: "setup" }).'}\nSettings: ${JSON.stringify(cfg)}`, data: { config: cfg, file: has ? path.relative(cwd, file) : null, root } };
 }
 
 export { runAlert };

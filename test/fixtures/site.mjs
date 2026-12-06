@@ -9,14 +9,16 @@ const page = (title, body) => `<!doctype html><html lang="en"><head><meta charse
 export function startFixtureSite(port = 0) {
   const orders = [];
   const customers = [];
-  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false };
+  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false, payIgnoresErrors: false, cartNoErrorText: false, cartDelayMs: 0 };
   // ui.banner: a big banner on the dashboard (screenshot tests); mail.port: SMTP server sign-up mail goes to
   const mail = { port: 0, sent: [] };
   // a product catalogue to scrape: 12 products, 4 per page, each with a detail page
   const products = Array.from({ length: 12 }, (_, i) => ({ id: 201 + i, name: ['Desk Lamp', 'Office Chair', 'Notebook', 'Pen Set', 'Monitor Stand', 'Keyboard', 'Mouse Pad', 'Desk Mat', 'Cable Box', 'Lamp Shade', 'Plant Pot', 'Wall Clock'][i], price: 499 + i * 200, rating: (3.5 + (i % 4) * 0.4).toFixed(1), stock: 5 + i }));
   const signups = new Map();
   // ui.redesign: the customer form gets new ids, labels, layout and button text (self-healing tests)
-  const ui = { redesign: false, banner: false };
+  const ui = { redesign: false, banner: false, secureHeaders: false };
+  // test data resets asked for by hooks (POST /test/reset)
+  const resets = [];
   // signed-in sessions (cookie sid): admin@... is an admin, others are staff
   const sessions = new Map();
   const passwords = { 'admin@acme.io': 'secret', 'staff@acme.io': 'staffpw' };
@@ -39,7 +41,14 @@ export function startFixtureSite(port = 0) {
         <button type="submit">Save customer</button></form>`);
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
-    const send = (html, code = 200) => { res.writeHead(code, { 'content-type': 'text/html' }); res.end(html); };
+    const SECURE = { 'content-security-policy': "default-src 'self' 'unsafe-inline' data:; frame-ancestors 'none'", 'x-content-type-options': 'nosniff', 'referrer-policy': 'strict-origin-when-cross-origin' };
+    const send = (html, code = 200) => { res.writeHead(code, { 'content-type': 'text/html', ...(ui.secureHeaders ? SECURE : { 'x-powered-by': 'Express' }) }); res.end(html); };
+    if (url.pathname === '/test/reset' && req.method === 'POST') {
+      const body = String(await readBody(req));
+      if (req.headers['x-reset-key'] !== 'k123') { res.writeHead(403); return res.end('no'); }
+      resets.push(body);
+      res.writeHead(204); return res.end();
+    }
     if (url.pathname === '/robots.txt') { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('User-agent: *\nDisallow: /private\n'); }
     if (url.pathname === '/products' || url.pathname === '/private/products') {
       const q = String(url.searchParams.get('q') || '').toLowerCase();
@@ -183,6 +192,28 @@ export function startFixtureSite(port = 0) {
       return send(page('Menu', `<style>.sub{display:none}.menu:hover .sub{display:block}</style><div class="menu"><span id="more">More ▾</span><div class="sub"><a href="/reports">Reports</a></div></div>`));
     }
     if (url.pathname === '/reports') return send(page('Reports', bugs.reportsDown ? '<p>Not available right now</p>' : '<p>Monthly report</p>'));
+    // a cart that loads from an API and a Pay button that posts (broken-server tests):
+    // bugs.payIgnoresErrors = goes to "paid" even when the payment call fails;
+    // bugs.cartNoErrorText = a failed cart load shows nothing
+    if (url.pathname === '/api/cart') { if (bugs.cartDelayMs) await new Promise((r) => setTimeout(r, bugs.cartDelayMs)); res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(products.slice(0, 2).map((p) => ({ id: p.id, name: p.name, price: p.price })))); }
+    if (url.pathname === '/api/pay' && req.method === 'POST') { await readBody(req); res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"paid":true}'); }
+    if (url.pathname === '/checkout') {
+      return send(page('Checkout', `<ul id="items"></ul><p id="msg" role="status"></p><button id="pay">Pay now</button><script>
+        const msg = document.getElementById('msg'), pay = document.getElementById('pay');
+        fetch('/api/cart').then((r) => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))).then((items) => {
+          const ul = document.getElementById('items');
+          if (!items.length) { ul.innerHTML = '<li>Your cart is empty</li>'; return; }
+          for (const it of items) { const li = document.createElement('li'); li.textContent = it.name + ' ₹' + it.price; ul.appendChild(li); }
+        }).catch(() => { if (!${bugs.cartNoErrorText}) msg.textContent = 'Could not load your cart. Try again.'; });
+        pay.onclick = async () => {
+          msg.textContent = 'Paying…'; pay.disabled = true;
+          const r = await fetch('/api/pay', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+          if (r.ok || ${bugs.payIgnoresErrors}) { location.href = '/paid'; return; }
+          msg.textContent = 'Payment failed, please try again'; pay.disabled = false;
+        };
+      </script>`));
+    }
+    if (url.pathname === '/paid') return send(page('Paid', '<p>Thank you for your order</p>'));
     // a button that appears when a slow API answers (bugs.lateButtonMs): a flaky step
     if (url.pathname === '/api/ready') { await new Promise((r) => setTimeout(r, bugs.lateButtonMs)); res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"ready":true}'); }
     if (url.pathname === '/late') {
@@ -231,7 +262,7 @@ export function startFixtureSite(port = 0) {
     send(page('Not found', ''), 404);
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => {
-    resolve({ server, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
+    resolve({ server, resets, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
   }));
 }
 

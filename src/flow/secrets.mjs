@@ -7,11 +7,15 @@ export function secretsFile(cwd) {
 }
 
 export function readSecrets(cwd) {
+  let out = {};
   try {
-    return JSON.parse(fs.readFileSync(secretsFile(cwd), 'utf8')) || {};
-  } catch {
-    return {};
+    out = JSON.parse(fs.readFileSync(secretsFile(cwd), 'utf8')) || {};
+  } catch {}
+  // CI: the secrets come from the job (a repository secret holding the same JSON)
+  if (process.env.OPSCODE_AUTOMATION_SECRETS) {
+    try { out = { ...out, ...JSON.parse(process.env.OPSCODE_AUTOMATION_SECRETS) }; } catch {}
   }
+  return out;
 }
 
 export function mergeSecrets(cwd, secrets) {

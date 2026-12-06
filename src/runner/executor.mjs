@@ -19,6 +19,8 @@ import { scopeFor, resolveUploadFiles } from '../flow/frames.mjs';
 import { readVars, saveVars, extractFrom } from '../data/vars.mjs';
 import { requestPattern } from '../recorder/recorder.mjs';
 import { writeRunReport } from '../report/report.mjs';
+import { createSecurityChecker } from '../security/security.mjs';
+import { startRecording } from './recording.mjs';
 
 /**
  * Requests saved on a node while recording (POST/PUT/PATCH/DELETE after the action) must happen
@@ -31,9 +33,19 @@ export async function checkStepRequests(step, logs, since, { timeoutMs = 6000 } 
   const seen = [];
   for (const w of wanted) {
     let hit = null;
-    while (!hit) {
-      hit = logs.find((l) => l.timestamp >= since && String(l.method).toUpperCase() === w.method && requestPattern(l.url) === w.pattern) || null;
-      if (hit || Date.now() > end) break;
+    const same = (l) => l.timestamp >= since && String(l.method).toUpperCase() === w.method && requestPattern(l.url) === w.pattern;
+    // a page that goes on to another page right after the answer cancels reading its body: that
+    // shows as an "aborted" entry next to the answer, so an answered entry counts first
+    const answered = (l) => !l.failed && l.status > 0 && l.status < 400;
+    let abortedSince = 0;
+    while (true) {
+      const all = logs.filter(same);
+      hit = all.find(answered) || null;
+      if (all.length && !abortedSince) abortedSince = Date.now();
+      // only "aborted" for 1.5 s: it was cancelled before it got an answer
+      if (hit || Date.now() > end || (abortedSince && Date.now() - abortedSince > 1500)) { hit = hit || all[0] || null; break; }
+      // an entry that is not an "aborted" one is final
+      if (all.some((l) => !/ERR_ABORTED/.test(String(l.errorText || '')))) { hit = all.find((l) => !/ERR_ABORTED/.test(String(l.errorText || ''))); break; }
       await new Promise((r) => setTimeout(r, 150));
     }
     if (!hit) throw new Error(`Expected the app to send ${w.method} ${w.pattern} (it did when recorded), but no such request was made`);
@@ -242,6 +254,11 @@ export async function runFlow(session, flowInput, options = {}) {
     cwd, flow, flowPath: flowFilePath, runId, runDir, options,
     generatedValues: () => [...dataUsed.filter((d) => d.source !== 'recorded' && d.source !== 'secret').map((d) => d.value), ...Object.values(varsSet)],
   });
+  // security checks of every page the run opens (src/security/security.mjs)
+  const security = createSecurityChecker({ cwd, flow, runId, runDir, options });
+  security.attach(page);
+  // a recording (screencast) and a Playwright trace, kept when the run fails (src/runner/recording.mjs)
+  const recording = await startRecording(session, { runDir, mode: options.record || 'failures', trace: options.trace || 'failures' }).catch(() => null);
   let lastStepStart = 0;
   let prevStepStart = 0;
   // Variables: saved ones (from earlier flows), plus any given for this run; values set during the
@@ -263,6 +280,81 @@ export async function runFlow(session, flowInput, options = {}) {
   };
   const unexpectedDialogs = [];
   if (page && typeof page.on === 'function') page.on('dialog', onDialog);
+  // Broken-server tests (0.9.0, src/faults/faults.mjs): chosen API calls fail, are slow or come
+  // back empty, and what the page shows right after is kept (faultReactions).
+  const faults = Array.isArray(options.faults) ? options.faults : [];
+  const faultHits = [];
+  const faultReactions = [];
+  const pageErrors = [];
+  const faultOf = (method, url) => faults.find((f) => f.method === String(method).toUpperCase() && f.pattern === requestPattern(url));
+  const onPageError = (e) => pageErrors.push(String(e?.message || e).split('\n')[0].slice(0, 300));
+  const faultUrl = (u) => faults.some((f) => f.pattern === requestPattern(u.href || String(u)));
+  const faultRoute = async (route) => {
+    const req = route.request();
+    const f = faultOf(req.method(), req.url());
+    if (!f) return route.fallback();
+    faultHits.push({ at: Date.now(), method: f.method, pattern: f.pattern, kind: f.kind, url: req.url(), errorsAt: pageErrors.length });
+    if (f.kind === 'offline') return route.abort('internetdisconnected');
+    if (f.kind === 'slow') { await new Promise((r) => setTimeout(r, Number(f.delayMs) || 4000)); return route.continue().catch(() => {}); }
+    if (f.kind === 'empty') return route.fulfill({ status: 200, contentType: 'application/json', body: f.emptyBody || '[]' });
+    if (f.kind === 'unauthorized') return route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"Unauthorized (made by Automation Studio to test error handling)"}' });
+    return route.fulfill({ status: Number(f.status) || 500, contentType: 'application/json', body: '{"error":"Internal server error (made by Automation Studio to test error handling)"}' });
+  };
+  if (faults.length && page && typeof page.route === 'function') {
+    await page.route(faultUrl, faultRoute);
+    page.on('pageerror', onPageError);
+  }
+  /** What the page shows: its text lines, a loading sign, a blank page. */
+  const pageState = async () => {
+    try {
+      return await page.evaluate(() => {
+        const vis = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+        const text = document.body ? document.body.innerText || '' : '';
+        const busyEl = [...document.querySelectorAll('[aria-busy="true"], [role=progressbar], .spinner, .loading, .loader, [class*="spinner" i], [class*="skeleton" i]')].some(vis);
+        const disabled = [...document.querySelectorAll('button[disabled], [role=button][aria-disabled="true"]')].filter(vis).length;
+        const alerts = [...document.querySelectorAll('[role=alert], [role=status], [aria-live], .error, .alert, .toast, .notification, .invalid-feedback, [class*="error" i], [class*="toast" i]')].filter(vis).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 10);
+        return { lines: text.split('\n').map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 500), busyEl, disabled, alerts, textLen: text.trim().length };
+      });
+    } catch {
+      return { lines: [], busyEl: false, disabled: 0, alerts: [], textLen: 0 };
+    }
+  };
+  const ERRORISH = /error|fail|wrong|try again|unable|could ?n[o']t|can ?n[o']t|problem|unavailable|offline|no (internet|connection)|network|timed? ?out|went wrong|not (saved|available)|sign in again|session (has )?expired|denied/i;
+  const BUSYISH = /\b(loading|saving|paying|processing|please wait|submitting|sending|updating)\b|…\s*$/im;
+  /** After the step that made a broken call: what the user is shown (or not). */
+  const observeFault = async (rawStep, stepIndex, hitsBefore, before, beforeUrl) => {
+    if (!faults.length || !page || faultReactions.some((r) => r.stepIndex === stepIndex)) return;
+    const until = Date.now() + 1200;
+    while (faultHits.length === hitsBefore && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+    if (faultHits.length === hitsBefore) return;
+    const hit = faultHits[hitsBefore];
+    let st;
+    let messages = [];
+    const newLines = (x) => x.lines.filter((l) => !before.lines.includes(l));
+    if (hit.kind === 'slow') {
+      await new Promise((r) => setTimeout(r, Math.min(1200, (Number(faults.find((f) => f.pattern === hit.pattern)?.delayMs) || 4000) / 3)));
+      st = await pageState();
+    } else {
+      const end = Date.now() + (Number(options.faultObserveMs) || 4000);
+      do {
+        await new Promise((r) => setTimeout(r, 300));
+        st = await pageState();
+        messages = [...new Set([...st.alerts.filter((a) => ERRORISH.test(a)), ...newLines(st).filter((l) => ERRORISH.test(l) && l.length < 300)])].slice(0, 5);
+      } while (!messages.length && Date.now() < end);
+    }
+    const busy = st.busyEl || st.disabled > before.disabled || newLines(st).some((l) => BUSYISH.test(l)) || st.alerts.some((a) => BUSYISH.test(a));
+    const now = page.url();
+    const res = rawStep.result;
+    const wentOn = !!(res?.url && res.observed && beforeUrl && !samePage(beforeUrl, res.url) && samePage(now, res.url));
+    let shot;
+    try {
+      const f = path.join(runDir, 'faults', `step-${stepIndex}.jpg`);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      await page.screenshot({ path: f, type: 'jpeg', quality: 60, timeout: 5000 });
+      shot = path.relative(runDir, f);
+    } catch {}
+    faultReactions.push({ stepIndex, nodeId: rawStep.id, label: rawStep.label || rawStep.description || rawStep.id, kind: hit.kind, method: hit.method, pattern: hit.pattern, messages, busy, blank: st.textLen < 5, pageErrors: pageErrors.slice(hit.errorsAt), url: now, wentOn, shot });
+  };
   const pathTaken = [];
   let currentId = options.fromNode || flow.entry;
   let idx = -1;
@@ -313,6 +405,8 @@ export async function runFlow(session, flowInput, options = {}) {
     }
 
     const beforeUrl = typeof page?.url === 'function' ? page.url() : null;
+    const hitsBefore = faultHits.length;
+    const faultBefore = faults.length ? await pageState() : null;
     let stepError = null;
     let layerUsed = '';
     let healed = false;
@@ -624,15 +718,23 @@ export async function runFlow(session, flowInput, options = {}) {
         }
       }
 
+      if (faults.length) {
+        await observeFault(rawStep, stepIndex, hitsBefore, faultBefore, beforeUrl);
+        // the call failed and the page did not go on: no need to wait for the recorded next page
+        const r = faultReactions.find((x) => x.stepIndex === stepIndex);
+        if (r && ['error', 'offline', 'unauthorized'].includes(r.kind) && !r.wentOn) throw new Error(`Stopped here: ${r.method} ${r.pattern} was made to fail (${r.kind}) to see what the page shows`);
+      }
       if (RESULT_CHECK_ACTIONS.has(act) && act !== 'goto' && act !== 'navigate') {
         await page?.waitForLoadState?.('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        await checkStepResult(page, step, Number(rawStep.resultTimeoutMs) || 10000);
+        await checkStepResult(page, step, (Number(rawStep.resultTimeoutMs) || 10000) + (Number(options.faultSlackMs) || 0));
       }
-      // the server calls this action made when recorded must happen again and succeed
-      if (page && options.checkRequests !== false && Array.isArray(rawStep.requests) && rawStep.requests.length) {
+      // the server calls this action made when recorded must happen again and succeed (not the
+      // ones a broken-server test breaks on purpose)
+      const wantRequests = faults.length ? (rawStep.requests || []).filter((r) => !faults.some((f) => f.method === r.method && f.pattern === r.pattern)) : rawStep.requests;
+      if (page && options.checkRequests !== false && Array.isArray(wantRequests) && wantRequests.length) {
         const all = recorder.getAllTelemetry?.().networkLogs || recorder.networkLogs || [];
         // a dialog's requests are sent while the action before it (that opened it) runs
-        await checkStepRequests(rawStep, all, act === 'dialog' && prevStepStart ? prevStepStart : stepStartTime);
+        await checkStepRequests({ ...rawStep, requests: wantRequests }, all, act === 'dialog' && prevStepStart ? prevStepStart : stepStartTime, { timeoutMs: 6000 + (Number(options.faultSlackMs) || 0) });
       }
       // publish the value this fill used (for later steps and other flows)
       if (rawStep.exportAs && (act === 'fill' || act === 'select') && step.value != null) {
@@ -650,6 +752,7 @@ export async function runFlow(session, flowInput, options = {}) {
       try {
         checkInfo = await checker.afterStep(page, rawStep, { changedPage: changedPage(rawStep, act, beforeUrl, typeof page?.url === 'function' ? page.url() : null), durationMs });
       } catch {}
+      try { await security.afterStep(page, rawStep, { changedPage: changedPage(rawStep, act, beforeUrl, typeof page?.url === 'function' ? page.url() : null) }); } catch {}
       // a small picture of every step, for the run report (src/report/report.mjs)
       let shot;
       if (page && options.stepShots !== false && typeof page.screenshot === 'function') {
@@ -718,6 +821,7 @@ export async function runFlow(session, flowInput, options = {}) {
         });
       }
     } catch (err) {
+      if (faults.length) await observeFault(rawStep, stepIndex, hitsBefore, faultBefore, beforeUrl);
       // a flaky-step fix: try again when the action did not happen (same page, nothing sent)
       if (rawStep.retry && retryState.n < Math.min(5, Number(rawStep.retry.times) || 0) && mayRetry(rawStep, act, err, beforeUrl, page, recorder.getStepTelemetry(stepIndex))) {
         retryState.n++;
@@ -844,8 +948,17 @@ export async function runFlow(session, flowInput, options = {}) {
   if (failedCount === 0 && !options.untilNode) {
     try { await checker.finish(page, getNode(flow, pathTaken[pathTaken.length - 1])); } catch {}
   }
+  if (!options.untilNode) {
+    try { await security.finish(page, getNode(flow, pathTaken[pathTaken.length - 1])); } catch {}
+  }
+  security.detach();
+  const kept = recording ? await recording.stop({ keep: failedCount > 0 }).catch(() => null) : null;
   recorder.stop();
   if (page && typeof page.off === 'function') page.off('dialog', onDialog);
+  if (faults.length && page && typeof page.unroute === 'function') {
+    await page.unroute(faultUrl, faultRoute).catch(() => {});
+    page.off('pageerror', onPageError);
+  }
   try { saveVars(cwd, varsSet, { flowId: flow.id || flowSlug, runId, env: options.varsEnv }); } catch {}
 
   const durationMs = Date.now() - flowStartTime;
@@ -886,9 +999,15 @@ export async function runFlow(session, flowInput, options = {}) {
     device: options.device || undefined,
     browser: options.browser || undefined,
     ...checker.summary(),
+    ...security.summary(),
+    recording: kept?.frames ? kept : undefined,
+    trace: kept?.trace || undefined,
     baseUrl: options.baseUrl || undefined,
     role: options.role || undefined,
     unexpectedDialogs: unexpectedDialogs.length ? unexpectedDialogs : undefined,
+    faults: faults.length ? faults : undefined,
+    faultHits: faults.length ? faultHits.length : undefined,
+    faultReactions: faults.length ? faultReactions : undefined,
     summary: `${ok ? 'SUCCESS' : 'FAILED'}: ${passedCount}/${pathTaken.length} steps passed${pathTaken.length !== steps.length ? ` (path of ${pathTaken.length} of ${steps.length} nodes)` : ''} (${healedCount} healed) in ${(durationMs / 1000).toFixed(2)}s`,
   };
 
@@ -898,7 +1017,8 @@ export async function runFlow(session, flowInput, options = {}) {
     try { runSummary.issues = recordRunIssues(cwd, flow, runSummary); } catch (e) { runSummary.issues = { error: e.message }; }
     // what the checks found (screenshots, accessibility, speed) counts as the run's issues too
     const ci = runSummary.checkIssues || {};
-    if (runSummary.issues && !runSummary.issues.error) for (const k of ['opened', 'reopened', 'updated', 'closed']) runSummary.issues[k] = [...new Set([...(runSummary.issues[k] || []), ...(ci[k] || [])])];
+    const si = runSummary.securityIssues || {};
+    if (runSummary.issues && !runSummary.issues.error) for (const k of ['opened', 'reopened', 'updated', 'closed']) runSummary.issues[k] = [...new Set([...(runSummary.issues[k] || []), ...(ci[k] || []), ...(si[k] || [])])];
   }
 
   // the run's report (report.html in the run folder; src/report/report.mjs)
