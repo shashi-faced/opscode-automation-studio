@@ -9,7 +9,8 @@ import { deviceSpec, openRunSession } from './devices.mjs';
  */
 export function runContext(cwd, params = {}, flow = null, { resolveFlowPath } = {}) {
   const cfg = readEnvConfig(cwd);
-  const env = resolveEnv(cwd, params.env || null);
+  // baseUrl: a one-off environment (CI: the app started in the job, a preview deployment)
+  const env = params.baseUrl ? { name: params.env || 'ci', baseUrl: normalizeBaseUrl(params.baseUrl), vars: {} } : resolveEnv(cwd, params.env || null);
   if (env) env.varsEnv = env.name !== cfg.default ? env.name : null;
   const role = params.role || flow?.role || null;
   const device = deviceSpec(params.device || null)?.name || null;
@@ -23,6 +24,9 @@ export function runContext(cwd, params = {}, flow = null, { resolveFlowPath } = 
     healing: params.healing || undefined,
     visual: params.visual || undefined,
     a11y: params.a11y === undefined ? undefined : params.a11y,
+    security: params.security === undefined ? undefined : params.security,
+    record: params.record || undefined,
+    trace: params.trace || undefined,
     device: device || undefined,
     browser: browser || undefined,
   };

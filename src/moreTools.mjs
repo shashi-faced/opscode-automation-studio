@@ -10,6 +10,7 @@ import { ensureFlowGraph, getNode, outgoing } from './flow/graph.mjs';
 import { negativeCases, acceptancePoint, judgeCase } from './data/negative.mjs';
 import { readHistory, createdValues } from './data/runData.mjs';
 import { recordFinding, resolveFinding, loadIssues, saveIssues, updateIssue, issuesMarkdown } from './issues/tracker.mjs';
+import { exportToTracker, trackerState } from './issues/trackers.mjs';
 import { loadProject, saveProject } from './graph/project.mjs';
 import { runContext, cleanOpts } from './env/runContext.mjs';
 
@@ -50,11 +51,12 @@ export const MORE_TOOL_DEFS = [
   },
   {
     name: 'automation_issue_export',
-    description: 'Open a GitHub issue for a tracked issue (with the error, what the page said, failed requests, data used and how to reproduce), using the GitHub CLI (gh). This publishes to GitHub: ask the user first. The link is saved on the issue.',
+    description: 'Send a tracked issue (with the error, what the page said, failed requests, data used and how to reproduce) to GitHub (gh CLI), Jira or Linear (set up with automation_trackers). This publishes outside: ask the user first and say where. The link is saved on the issue.',
     parameters: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Issue id, e.g. ISS-0003' },
+        to: { type: 'string', enum: ['github', 'jira', 'linear'], description: 'Where (default github)' },
         repo: { type: 'string', description: 'owner/name (default: the workspace\'s GitHub repository)' },
         labels: { type: 'array', items: { type: 'string' }, description: 'Labels to add (must exist in the repository)' },
       },
@@ -63,7 +65,7 @@ export const MORE_TOOL_DEFS = [
   },
   {
     name: 'automation_issue_sync',
-    description: 'Check the GitHub issues opened by automation_issue_export: a closed GitHub issue marks the tracked issue fixed (the next passing run closes it); a reopened one reopens it.',
+    description: 'Check the GitHub, Jira and Linear issues opened by automation_issue_export: done / closed there marks the tracked issue fixed (the next passing run closes it), cancelled there marks it won\'t fix, reopened there reopens it.',
     parameters: { type: 'object', properties: {}, required: [] },
   },
   {
@@ -380,6 +382,17 @@ async function issueExport(params, cwd) {
   const store = loadIssues(cwd);
   const i = store.issues.find((x) => x.id.toLowerCase() === String(params.id).toLowerCase());
   if (!i) return { ok: false, text: `Issue ${params.id} not found.` };
+  const to = String(params.to || 'github').toLowerCase();
+  if (to === 'jira' || to === 'linear') {
+    const had = (i.links || []).find((l) => l.system === to);
+    if (had) return { ok: true, text: `${i.id} is already in ${to === 'jira' ? 'Jira' : 'Linear'}: ${had.key} ${had.url}`, data: had };
+    let link;
+    try { link = await exportToTracker(cwd, to, i, issueBody(i)); } catch (e) { return { ok: false, text: e.message }; }
+    i.links = [...(i.links || []), link];
+    i.history.push({ at: new Date().toISOString(), status: i.status, by: 'agent', note: `Sent to ${to === 'jira' ? 'Jira' : 'Linear'}: ${link.key} ${link.url}` });
+    saveIssues(cwd, store);
+    return { ok: true, text: `${i.id} → ${link.key} ${link.url}`, data: link };
+  }
   if (i.external?.url) return { ok: true, text: `${i.id} is already on GitHub: ${i.external.url}`, data: i.external };
   let repo = params.repo;
   try {
@@ -405,8 +418,32 @@ async function issueExport(params, cwd) {
 async function issueSync(params, cwd) {
   const store = loadIssues(cwd);
   const linked = store.issues.filter((i) => i.external?.system === 'github' && i.external.number);
-  if (!linked.length) return { ok: true, text: 'No issues are linked to GitHub yet (automation_issue_export).', data: { changed: [] } };
+  const others = store.issues.filter((i) => (i.links || []).length);
+  if (!linked.length && !others.length) return { ok: true, text: 'No issues are linked to GitHub, Jira or Linear yet (automation_issue_export).', data: { changed: [] } };
   const changed = [], errors = [];
+  // Jira and Linear
+  for (const i of others) {
+    for (const l of i.links) {
+      let state;
+      try { state = await trackerState(cwd, l); } catch (e) { errors.push(`${i.id} (${l.key}): ${e.message}`); continue; }
+      const was = l.state;
+      l.state = state;
+      const where = `${l.system === 'jira' ? 'Jira' : 'Linear'} ${l.key}`;
+      if (state === 'done' && i.status === 'open') {
+        i.status = 'fixed';
+        i.history.push({ at: new Date().toISOString(), status: 'fixed', by: l.system, note: `${where} done: marked fixed, verify with a run` });
+        changed.push(`${i.id} fixed (${where} done)`);
+      } else if (state === 'cancelled' && i.status === 'open') {
+        i.status = 'wont_fix';
+        i.history.push({ at: new Date().toISOString(), status: 'wont_fix', by: l.system, note: `${where} cancelled` });
+        changed.push(`${i.id} won't fix (${where} cancelled)`);
+      } else if (state === 'open' && was && was !== 'open' && (i.status === 'fixed' || i.status === 'closed' || i.status === 'wont_fix')) {
+        i.status = 'open';
+        i.history.push({ at: new Date().toISOString(), status: 'open', by: l.system, note: `${where} reopened` });
+        changed.push(`${i.id} reopened (${where} reopened)`);
+      }
+    }
+  }
   for (const i of linked) {
     let state;
     try {
@@ -431,7 +468,7 @@ async function issueSync(params, cwd) {
   const verify = store.issues.filter((i) => i.status === 'fixed').map((i) => i.reproduce).filter(Boolean);
   return {
     ok: errors.length === 0,
-    text: `${linked.length} linked issue(s) checked. ${changed.length ? changed.join('; ') : 'No change.'}${errors.length ? `\nErrors: ${errors.join('; ')}` : ''}${verify.length ? `\nVerify the fixed ones:\n${verify.join('\n')}` : ''}`,
+    text: `${linked.length + others.length} linked issue(s) checked. ${changed.length ? changed.join('; ') : 'No change.'}${errors.length ? `\nErrors: ${errors.join('; ')}` : ''}${verify.length ? `\nVerify the fixed ones:\n${verify.join('\n')}` : ''}`,
     data: { changed, errors },
   };
 }
@@ -549,6 +586,11 @@ async function explore(params, cwd, ctx) {
     if (page !== session.page) await page.close().catch(() => {});
     if (!session.isCdp) await closeSession(session);
   }
+  // kept for the coverage map (automation_coverage)
+  try {
+    fs.mkdirSync(path.join(cwd, 'automation'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'automation', 'explore.json'), JSON.stringify({ at: new Date().toISOString(), origin, pages: pages.map((p) => ({ url: p.url, path: p.path, title: p.title, heading: p.heading, forms: p.forms?.length || 0, error: p.error })) }, null, 2), 'utf8');
+  } catch {}
   // Proposal: a feature per first path segment; a flow per form, and one to open each page.
   const features = new Map();
   const cap = (s) => String(s || 'Home').replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());

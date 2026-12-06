@@ -107,6 +107,39 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 - **Scraper watch and trends**: a scraper's `watch` picks changes worth an alert (new, gone, changed
   fields, a minimum change, a direction, an item crossing a limit); `automation_scrape_data`
   `trend` follows a number field over the runs.
+- **Broken-server tests** (0.9.0, `src/faults/faults.mjs`): one replay per API call and kind
+  (`error` 500, `offline`, `unauthorized` 401, `slow`, `empty`): the executor routes that call
+  (`options.faults`), skips its server check, and keeps what the page shows right after
+  (`faultReactions`: error-like messages, a loading sign, a blank page, script errors, whether it
+  went on to the recorded next page). Verdicts: handled, false-success, broken, stuck, silent,
+  no-feedback; problems are error-handling issues; results in `automation/faults/<flow>.json`.
+- **Coverage map** (`src/coverage/coverage.mjs`): routes from the app's code (React Router, Vue,
+  Angular, Next.js pages/app, Express/Koa/Fastify, NestJS, Flask, FastAPI, Django, Spring, Rails),
+  explored pages (`automation/explore.json`), the flows, runs' fetch/xhr calls and API test suites;
+  `automation/coverage.json`.
+- **Pull-request checks** (`src/ci/ci.mjs`): `opscode-automation ci --base origin/main` runs the flows a
+  change affects (`--all` every flow) headless, writes `summary.md` (the PR comment), `result.json`
+  and `report.html`, appends to the job summary, and exits 1 when a flow fails. `automation_ci setup`
+  writes `.github/workflows/automation-studio.yml` (install from this repository, optional app start,
+  the check, the report as an artifact, a sticky PR comment). Secrets come from
+  `OPSCODE_AUTOMATION_SECRETS` (the repository secret AUTOMATION_SECRETS).
+- **Security checks** (0.10.0, `src/security/security.mjs`): passive; the run's document answers,
+  cookies and in-page facts give rules (CSP, frame protection, nosniff, HSTS, Referrer-Policy, server
+  version, cookie Secure / HttpOnly / SameSite, mixed content, insecure forms, secrets in URLs, CORS
+  with credentials); `security: true` on runs or `automation_security`. Issues per site or page.
+- **Load tests** (`src/load/load.mjs`): the flow's API suite from N users (Playwright request
+  contexts with the role's saved cookies, new data each round) for a time; per call median / 95% /
+  99% / slowest, errors, requests per second and a per-second timeline; `automation/load/<flow>.json`.
+  A non-local target needs `confirm: true`.
+- **Test data hooks** (`src/data/hooks.mjs`): `automation/hooks.json` commands or requests at
+  beforeAll / beforeEach / afterEach / afterAll (project or flow); flow runs and batches run them.
+- **Recordings** (`src/runner/recording.mjs`): a CDP screencast (last 400 frames) kept for failed runs
+  in `<run>/recording/` and played in the report; a Playwright trace (`trace.zip`) outside the user's
+  own browser, or with `trace: "always"`.
+- **Jira and Linear** (`src/issues/trackers.mjs`): `automation_trackers` set-up, `automation_issue_export
+  { to }` and `automation_issue_sync` (tokens: `jira.token`, `linear.apiKey` secrets).
+- **Page map** (`src/story/pageMap.mjs`): forms, fields, buttons and links of a page with ready targets,
+  for recording a flow from a user story.
 - **Devices and browsers** (`src/env/devices.mjs`): `device` emulates a Playwright device on Opscode's
   Chromium over CDP (size, pixel ratio, touch, user agent; put back after the run); `browser`
   launches Playwright's Firefox / WebKit when installed (never downloaded by the agent).
@@ -140,7 +173,7 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_issues` / `automation_issue_update` | List tracked failures; mark fixed / won't fix, note, assignee |
 | `automation_flow_negative` | Wrong and boundary values per field; accepted ones become issues |
 | `automation_cleanup` | Delete records runs created (cleanup flow or HTTP request) |
-| `automation_issue_export` / `automation_issue_sync` | GitHub issue for a tracked issue; closed there = fixed here |
+| `automation_issue_export` / `automation_issue_sync` | GitHub, Jira or Linear issue for a tracked issue; done there = fixed here |
 | `automation_run_history` | Pass rate, last runs, flaky / failing / slow steps per flow |
 | `automation_explore` | Crawl an app, list pages and forms, propose (and lay out) features and flows |
 | `automation_export` | Playwright project (one test per flow and branch path) with a CI workflow |
@@ -149,6 +182,14 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_report` | HTML report of a run or a batch (`share`: one file with the pictures) |
 | `automation_flaky` | Flaky steps, why, and the fix (wait or retry); apply / undo |
 | `automation_alerts` | Alert channels (Slack, Teams, Discord, webhook, email), triggers, test |
+| `automation_faults` | Broken-server tests: each API call fails, is slow or empty; what the page shows |
+| `automation_coverage` | Pages and API calls of the app (code, explore) and which flows test them |
+| `automation_ci` | Pull-request checks: GitHub Actions workflow setup, settings, local preview |
+| `automation_security` | Passive security checks of a flow's pages or of URLs |
+| `automation_load` | Load test: many users send a flow's API calls; times, errors, throughput |
+| `automation_hooks` | Test data setup / reset: commands or requests around runs |
+| `automation_trackers` | Jira and Linear set-up (then `automation_issue_export { to }`) |
+| `automation_page_map` | A page's forms, fields, buttons and links with targets (tests from a story) |
 | `automation_flow_match` | Find a saved flow for a request |
 | `automation_graph_get` / `_save` | Module graph (project, features, flows, layout, dependencies) |
 | `automation_feature_create` / `automation_flow_create` | Add a feature / flow by hand |

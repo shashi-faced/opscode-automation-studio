@@ -19,9 +19,11 @@ import { cutAfter } from './flow/edit.mjs';
 import { STUDIO_TOOL_DEFS, STUDIO_TOOL_NAMES, runStudioTool } from './studioTools.mjs';
 import { QA_TOOL_DEFS, QA_TOOL_NAMES, runQaTool } from './qaTools.mjs';
 import { OPS_TOOL_DEFS, OPS_TOOL_NAMES, runOpsTool, runAlert } from './opsTools.mjs';
+import { EXTRA_TOOL_DEFS, EXTRA_TOOL_NAMES, runExtraTool } from './extraTools.mjs';
 import { readAlerts, sendAlert, sentText } from './alerts/alerts.mjs';
 import { writeBatchReport } from './report/report.mjs';
 import { batchFile } from './graph/project.mjs';
+import { runHooks, hooksText } from './data/hooks.mjs';
 import { SCRAPE_TOOL_DEFS, SCRAPE_TOOL_NAMES, runScrapeTool } from './scrapeTools.mjs';
 import {
   loadProject,
@@ -164,6 +166,10 @@ export const TOOL_DEFS = [
         device: { type: 'string', description: 'Run as a phone or tablet: "phone", "tablet", "iPhone 14", "Pixel 7", "iPad Mini", ... (default desktop)' },
         browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (default chromium, Opscode\'s browser). firefox and webkit need Playwright\'s builds installed' },
         alert: { type: 'boolean', description: 'Send the result to the alert channels (automation_alerts) like a batch run does (default false)' },
+        hooks: { type: 'boolean', description: 'Run the test data setup / reset hooks (automation_hooks; default true)' },
+        security: { type: 'boolean', description: 'Security checks of every page the run opens: headers, cookie flags, mixed content, forms over http, secrets in URLs, CORS (security issues)' },
+        record: { type: 'string', enum: ['failures', 'always', 'off'], description: 'Screencast of the run, kept for failed runs (default) or always; shown in the report' },
+        trace: { type: 'string', enum: ['failures', 'always', 'off'], description: 'Playwright trace (actions, DOM, network): failures (default, not in your own Opscode browser), always, off' },
       },
       required: ['flow'],
     },
@@ -336,6 +342,9 @@ export const TOOL_DEFS = [
         a11y: { description: 'Accessibility check of every page (see automation_flow_run)' },
         device: { type: 'string', description: 'Phone / tablet (see automation_flow_run)' },
         browser: { type: 'string', enum: ['chromium', 'firefox', 'webkit'], description: 'Browser engine (see automation_flow_run)' },
+        baseUrl: { type: 'string', description: 'Run on this address instead of an environment (e.g. the app started in CI, a preview deployment)' },
+        security: { type: 'boolean', description: 'Security checks of every page (see automation_flow_run)' },
+        record: { type: 'string', enum: ['failures', 'always', 'off'], description: 'Screencast of failed runs (see automation_flow_run)' },
         parallel: { type: 'number', description: 'Run up to this many flows at the same time (default 1, at most 8): flows whose prerequisites are done start together, each in a browser of its own (headless, own sign-in) besides Opscode\'s browser' },
         title: { type: 'string', description: 'Name of this run in the report and alerts (e.g. "Nightly regression")' },
         report: { type: 'boolean', description: 'Write a shareable HTML report of the batch (default true)' },
@@ -363,6 +372,7 @@ export const TOOL_DEFS = [
   ...STUDIO_TOOL_DEFS,
   ...QA_TOOL_DEFS,
   ...OPS_TOOL_DEFS,
+  ...EXTRA_TOOL_DEFS,
   ...SCRAPE_TOOL_DEFS,
 ];
 
@@ -448,6 +458,9 @@ export async function runTool(name, params = {}, context = {}) {
   }
   if (SCRAPE_TOOL_NAMES.has(name)) {
     return runScrapeTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
+  }
+  if (EXTRA_TOOL_NAMES.has(name)) {
+    return runExtraTool(name, params, cwd, { resolveFlowPath, onProgress: context.onProgress, runTool: (n, p) => runTool(n, p, context) });
   }
   if (OPS_TOOL_NAMES.has(name)) {
     return runOpsTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
@@ -681,7 +694,24 @@ export async function runTool(name, params = {}, context = {}) {
           replayRun: params.replayRun || null,
           ...cleanOpts(rc.runOpts),
         });
+        // test data setup and reset (automation/hooks.json); not for partial runs
+        const useHooks = params.hooks !== false && !params.untilNode && !params.fromNode;
+        const hookCtx = { flow: flowData, envName: rc.env?.name, baseUrl: rc.env?.baseUrl };
+        const hookNotes = [];
+        if (useHooks) {
+          const h = await runHooks(cwd, 'beforeAll', hookCtx);
+          if (h.results.length) hookNotes.push(hooksText('Before all', h));
+          if (!h.ok) return { ok: false, text: `Setup failed, the flow did not run. ${hooksText('Before all', h)}${h.results.find((x) => !x.ok)?.output ? `\n${h.results.find((x) => !x.ok).output}` : ''}`, data: { hooks: h } };
+        }
         for (let t = 0; t < times; t++) {
+          if (useHooks) {
+            const h = await runHooks(cwd, 'beforeEach', hookCtx);
+            if (h.results.length && t === 0) hookNotes.push(hooksText('Before each run', h));
+            if (!h.ok) {
+              await runHooks(cwd, 'afterAll', hookCtx);
+              return { ok: false, text: `Setup failed, the flow did not run. ${hooksText('Before each run', h)}${h.results.find((x) => !x.ok)?.output ? `\n${h.results.find((x) => !x.ok).output}` : ''}`, data: { hooks: h } };
+            }
+          }
           if ((t > 0 || rc.role) && startUrl && session.page && !params.fromNode) {
             await session.page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
           }
@@ -696,6 +726,14 @@ export async function runTool(name, params = {}, context = {}) {
             }
           }
           runs.push(r);
+          if (useHooks) {
+            const h = await runHooks(cwd, 'afterEach', { ...hookCtx, runId: r.runId });
+            if (h.results.length && (t === 0 || !h.ok)) hookNotes.push(hooksText('After each run', h));
+          }
+        }
+        if (useHooks) {
+          const h = await runHooks(cwd, 'afterAll', hookCtx);
+          if (h.results.length) hookNotes.push(hooksText('After all', h));
         }
         const res = runs[runs.length - 1];
 
@@ -753,6 +791,8 @@ export async function runTool(name, params = {}, context = {}) {
           const a = (r.a11y || []).filter((p) => p.problems?.length);
           if (r.a11y?.length) parts.push(`Accessibility: ${r.a11y.length} page(s) checked${a.length ? `; problems on ${a.map((p) => `${p.page} (${p.problems.map((x) => x.rule).join(', ')})`).join('; ')}` : ', no serious problems'}.`);
           if (r.speed?.length) parts.push(`Slow: ${r.speed.map((x) => `${x.page || x.nodeId} ${x.metric} ${x.value} ms (limit ${x.limit})`).join('; ')}.`);
+          if (r.security) parts.push(`Security: ${r.security.pages} page(s) checked${r.security.findings.length ? `; ${r.security.findings.map((f) => `${f.rule} (${f.scope}): ${f.detail}`).join('; ')}` : ', no problems'}.`);
+          if (r.recording || r.trace) parts.push(`Recording of the failure kept${r.trace ? ` with a Playwright trace (${r.trace})` : ''}: see the report.`);
           if (r.scrapes?.length) parts.push(`Scraped: ${r.scrapes.map((x) => `${x.scraper} ${x.count} item(s) (+${x.added} −${x.removed} ~${x.changed})${x.failedChecks.length ? `, failed checks: ${x.failedChecks.join('; ')}` : ''}`).join('; ')}.`);
           return parts.join('\n');
         };
@@ -768,7 +808,7 @@ export async function runTool(name, params = {}, context = {}) {
         }
         return {
           ok: res.ok,
-          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
+          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${hookNotes.length ? `\nTest data: ${hookNotes.join(' · ')}` : ''}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
           data: res,
         };
       } finally {
@@ -1041,7 +1081,7 @@ export async function runTool(name, params = {}, context = {}) {
         headless: params.headless ?? false,
         onProgress: context.onProgress,
         dataMode: params.data === 'recorded' ? 'recorded' : 'fresh',
-        envParams: { env: params.env, role: params.role, healing: params.healing, visual: params.visual, a11y: params.a11y, device: params.device, browser: params.browser },
+        envParams: { env: params.env, baseUrl: params.baseUrl, role: params.role, healing: params.healing, visual: params.visual, a11y: params.a11y, security: params.security, record: params.record, device: params.device, browser: params.browser },
         parallel: params.parallel,
         resolveFlowPath,
       });
@@ -1065,7 +1105,7 @@ export async function runTool(name, params = {}, context = {}) {
       const failedLines = res.results.filter((r) => r.status === 'fail').map((r) => `  ✗ ${r.flowName}${r.failedStep ? `: "${r.failedStep.label}" ${r.failedStep.error}` : ''}`);
       return {
         ok: res.ok,
-        text: [res.summary, res.poolError, ...failedLines, ...extra].filter(Boolean).join('\n'),
+        text: [res.summary, res.poolError, ...failedLines, ...(res.hooks || []).map((h) => `Test data: ${h}`), ...extra].filter(Boolean).join('\n'),
         data: res,
       };
     }

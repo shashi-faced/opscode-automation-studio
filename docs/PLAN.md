@@ -384,3 +384,33 @@ Tests: `test/part8.test.mjs` (unit: failure kinds and fixes, apply/undo, change 
 parsing, globs, alert texts, watch rules, trends, SMTP message) and `test/e2e_ops.test.mjs` (real
 Chrome: a flaky step fixed by a retry, three flows in parallel with a report, alerts to a webhook and
 to the built-in SMTP inbox, the flows a diff affects, a price-drop alert from a scraper).
+
+## Status of part 8 (2026-12-05)
+
+Version 0.9.0 (50 tools): broken-server tests (per call: error, offline, 401, slow, empty; verdicts
+handled / false-success / broken / stuck / silent / no-feedback as error-handling issues), a coverage
+map (routes from code of the common web frameworks, explored pages, flows, runs, API tests), and
+pull-request checks (`opscode-automation ci`, a GitHub Actions workflow from `automation_ci setup`, a PR
+comment and a failing check). Also: a server check now counts the answered entry of a call whose body
+the page did not read before moving on (it was reported as "aborted").
+
+Tests: `test/part9.test.mjs` (verdicts, routes of 10 frameworks, coverage levels, workflow and comment)
+and `test/e2e_09.test.mjs` (real Chrome: a checkout under a failing / offline / slow / empty server,
+a payment that "works" when the server fails, the coverage map from code and an explore, `ci` on a git
+repository: affected flow, comment, exit codes, a change no flow covers, setup and preview).
+
+Not done: the workflow is GitHub Actions only (GitLab / Bitbucket later); the PR comment is posted by
+the job with `gh`, not by the agent.
+
+## Status of part 9 (2026-12-06)
+
+Version 0.10.0 (55 tools): passive security checks (headers, cookies, mixed content, insecure forms,
+secrets in URLs, CORS), load tests from a flow's API calls (users, time, percentiles, errors,
+requests per second, timeline), test data hooks (commands / requests before and after runs), a
+screencast of failed runs played in the report plus a Playwright trace, Jira and Linear export and
+sync, and a page map for recording tests from a user story.
+
+Tests: `test/part10.test.mjs` (security rules, load against a local server with errors and limits,
+hooks with secrets / stop / clean-up, Jira and Linear against a fake API incl. sync) and
+`test/e2e_10.test.mjs` (real Chrome: security of a flow and of a URL, recording + trace of a failed
+run in its report, hooks around runs and batches, a load test and a slow call, the page map).

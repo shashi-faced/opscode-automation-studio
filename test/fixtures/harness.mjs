@@ -165,8 +165,17 @@ export async function startHarness() {
     chrome.kill('SIGKILL');
     await Promise.race([exited, sleep(5000)]);
     await site.close();
-    // Chrome's helper processes may still be writing the profile for a moment
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // Chrome's helper processes may still be writing the profile for a moment (longer on a busy
+    // machine): try again a few times, and leave the temporary folder rather than fail the test
+    for (let i = 0; i < 5; i++) {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        break;
+      } catch (e) {
+        if (i === 4) process.stderr.write(`could not remove ${tmp}: ${e.message}\n`);
+        else await sleep(1000);
+      }
+    }
   };
   return { site, port, tmp, ws, env, close };
 }

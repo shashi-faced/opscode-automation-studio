@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadIssues } from '../issues/tracker.mjs';
+import { readRecording } from '../runner/recording.mjs';
 
 const MAX_EMBED = 12 * 1024 * 1024;
 const readJson = (p, d = null) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
@@ -75,6 +76,19 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
     parts.push(`${pic(shot, 'The page when the step failed', 'shot wide')}</div>`);
   }
 
+  // the recording of the failure: a player over the screencast frames
+  if (run.recording?.frames && pictures !== 'none') {
+    let frames = readRecording(ctx.runDir);
+    const max = ctx.embed ? 120 : 400;
+    if (frames.length > max) { const stepN = frames.length / max; frames = Array.from({ length: max }, (_, i) => frames[Math.floor(i * stepN)]); }
+    const list = frames.map((f) => ({ src: imageSrc(cwd, f.file, ctx), ms: f.ms })).filter((f) => f.src);
+    if (list.length > 1) {
+      const id = `rec-${String(run.runId).replace(/[^a-z0-9-]/gi, '')}`;
+      parts.push(`<div class="recording" id="${id}"><h3>Recording${run.recording.durationMs ? ` (${secs(run.recording.durationMs)})` : ''}</h3><img class="shot wide" alt="Recording of the run" src="${esc(list[0].src)}"><div class="player"><button type="button" aria-label="Play">▶</button><input type="range" min="0" max="${list.length - 1}" value="0" aria-label="Position"><span class="meta">0.0 s</span></div><script>(function(){var f=${JSON.stringify(list).replace(/</g, '\u003c')};var r=document.getElementById(${JSON.stringify(id)}),img=r.querySelector('img'),b=r.querySelector('button'),s=r.querySelector('input'),t=r.querySelector('.meta'),i=0,timer=null;function show(n){i=n;img.src=f[n].src;s.value=n;t.textContent=(f[n].ms/1000).toFixed(1)+' s';}function stop(){clearTimeout(timer);timer=null;b.textContent='▶';}function next(){if(i>=f.length-1){stop();return;}var d=Math.min(1000,Math.max(60,f[i+1].ms-f[i].ms));show(i+1);timer=setTimeout(next,d);}b.onclick=function(){if(timer){stop();}else{if(i>=f.length-1)show(0);b.textContent='❚❚';timer=setTimeout(next,100);}};s.oninput=function(){stop();show(+s.value);};})();</script></div>`);
+    }
+  }
+  if (run.trace) parts.push(`<p class="meta">Playwright trace (every action with the page, network and console): <span class="mono">${esc(path.join(path.relative(cwd, ctx.runDir), run.trace))}</span>. Open it with <span class="mono">npx playwright show-trace &lt;file&gt;</span>, or drop the file on trace.playwright.dev (it stays on your computer).</p>`);
+
   parts.push('<ol class="steps">');
   for (const r of results) {
     const d = data.get(r.nodeId);
@@ -104,6 +118,12 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
   if (a11y.length) {
     parts.push('<h3>Accessibility</h3><table><tr><th>Page</th><th>Problem</th><th>Impact</th><th>Elements</th></tr>');
     for (const a of a11y) for (const p of a.problems) parts.push(`<tr><td class="mono">${esc(a.page)}</td><td>${esc(p.description || p.rule)}</td><td>${esc(p.impact)}</td><td>${esc(p.count)}</td></tr>`);
+    parts.push('</table>');
+  }
+  const sec = run.security?.findings || [];
+  if (sec.length) {
+    parts.push('<h3>Security</h3><table><tr><th>Where</th><th>Problem</th><th>Severity</th></tr>');
+    for (const f of sec) parts.push(`<tr><td class="mono">${esc(f.scope)}</td><td>${esc(f.detail)}</td><td class="${f.severity === 'high' ? 'bad' : ''}">${esc(f.severity)}</td></tr>`);
     parts.push('</table>');
   }
   if (run.pages?.length) {
@@ -151,6 +171,7 @@ pre{white-space:pre-wrap;font-family:var(--mono);font-size:12px;background:var(-
 img.shot{display:block;max-width:100%;border:1px solid var(--line);border-radius:6px;margin-top:6px}img.wide{max-height:520px;object-fit:contain}
 .trio{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}figure{margin:0}figcaption{font-size:12px;color:var(--muted)}
 table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
+.player{display:flex;gap:8px;align-items:center;margin-top:6px}.player button{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;padding:2px 10px;cursor:pointer}.player input{flex:1}
 .overview td:first-child{white-space:nowrap}.issues{padding-left:18px}a{color:inherit}
 @media (max-width:600px){main{padding:16px 16px 48px}.step{flex-wrap:wrap}}
 `;

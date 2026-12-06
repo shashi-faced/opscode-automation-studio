@@ -6,6 +6,7 @@ import { runFlow } from '../runner/executor.mjs';
 import { getBrowserSession, closeSession } from '../cdp/session.mjs';
 import { runContext, cleanOpts } from '../env/runContext.mjs';
 import { openWorkerPool } from '../env/devices.mjs';
+import { runHooks, hooksText } from '../data/hooks.mjs';
 
 function slugify(text) {
   return String(text || '')
@@ -649,6 +650,22 @@ export async function batchRunFlows(cwd, options = {}) {
   const batchId = `batch-${Date.now()}`;
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
+  // test data setup and reset (automation/hooks.json)
+  const useHooks = options.hooks !== false;
+  const rc0 = (() => { try { return runContext(cwd, envParams, null, { resolveFlowPath: options.resolveFlowPath }); } catch { return null; } })();
+  const hookBase = { envName: rc0?.env?.name, baseUrl: rc0?.env?.baseUrl };
+  const hookNotes = [];
+  if (useHooks) {
+    const h = await runHooks(cwd, 'beforeAll', { ...hookBase, runId: batchId });
+    if (h.results.length) hookNotes.push(hooksText('Before all', h));
+    if (!h.ok) {
+      return {
+        ok: false, batchId, startedAt, summary: `Batch run FAILED: setup failed, no flow ran. ${hooksText('Before all', h)}`,
+        totalFlows: runSequence.length, passedFlows: 0, failedFlows: 0, skippedFlows: runSequence.length, hooks: hookNotes,
+        results: runSequence.map((f) => ({ flowId: f.id, flowName: f.name, ok: false, status: 'idle', durationMs: 0, summary: 'Not run: the setup (before all) failed' })),
+      };
+    }
+  }
 
   let session;
   try {
@@ -705,6 +722,10 @@ export async function batchRunFlows(cwd, options = {}) {
         // environment, role and healing mode for this flow
         const flowJson = JSON.parse(fs.readFileSync(fullFlowPath, 'utf8'));
         const rc = runContext(cwd, envParams, flowJson, { resolveFlowPath: options.resolveFlowPath });
+        if (useHooks) {
+          const h = await runHooks(cwd, 'beforeEach', { ...hookBase, flow: flowJson });
+          if (!h.ok) throw new Error(`Setup failed (before each run): ${hooksText('', h).replace(/^: /, '')}`);
+        }
         if (rc.role && rc.role !== worker.lastRole) {
           const signIn = await rc.prepare(worker.session);
           if (!signIn.ok) throw new Error(`Could not sign in as ${rc.role}: ${signIn.error}`);
@@ -722,6 +743,10 @@ export async function batchRunFlows(cwd, options = {}) {
             if (onProgress) onProgress({ ...p, flowId: flow.id, flowName: flow.name, worker: worker.n });
           },
         });
+        if (useHooks) {
+          const h = await runHooks(cwd, 'afterEach', { ...hookBase, flow: flowJson, runId: res.runId });
+          if (!h.ok) hookNotes.push(`${flow.name}: ${hooksText('after each run', h)}`);
+        }
       } catch (err) {
         res = { ok: false, summary: err.message, durationMs: 0, results: [] };
       }
@@ -789,6 +814,10 @@ export async function batchRunFlows(cwd, options = {}) {
     await session.close();
   }
 
+  if (useHooks) {
+    const h = await runHooks(cwd, 'afterAll', { ...hookBase, runId: batchId });
+    if (h.results.length) hookNotes.push(hooksText('After all', h));
+  }
   results.sort((a, b) => order.get(a.flowId) - order.get(b.flowId));
   const passedCount = results.filter((r) => r.status === 'pass').length;
   const failedCount = results.filter((r) => r.status === 'fail').length;
@@ -810,6 +839,7 @@ export async function batchRunFlows(cwd, options = {}) {
     durationMs,
     env: envParams.env || undefined,
     role: envParams.role || undefined,
+    hooks: hookNotes.length ? hookNotes : undefined,
     results,
   };
   try {
