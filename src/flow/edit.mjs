@@ -5,7 +5,7 @@ import { suggestRule } from '../data/generate.mjs';
 
 export const EDITABLE_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'assert_text', 'assert_url', 'assert_visible', 'wait', 'scroll', 'screenshot', 'decision', 'dialog', 'email', 'scrape'];
 const TARGET_ACTIONS = new Set(['click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'assert_visible', 'extract']);
-const CHANGE_KEYS = new Set(['label', 'description', 'value', 'url', 'key', 'target', 'timeout', 'condition', 'action', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems']);
+const CHANGE_KEYS = new Set(['label', 'description', 'value', 'url', 'key', 'target', 'timeout', 'condition', 'action', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']);
 
 /**
  * A selectorSet for a target typed by hand: "label=Email", "text=Save", "placeholder=Search",
@@ -70,7 +70,7 @@ export function buildNode(flow, spec, id) {
   const action = String(spec.action || '').toLowerCase();
   if (!EDITABLE_ACTIONS.includes(action)) throw new Error(`Unknown action "${spec.action}". Use one of: ${EDITABLE_ACTIONS.join(', ')}.`);
   const node = { id: id || newNodeId(flow), action, source: 'edit' };
-  for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'exportAs', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems']) if (spec[k] !== undefined) node[k] = spec[k];
+  for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'exportAs', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']) if (spec[k] !== undefined && spec[k] !== null && spec[k] !== '') node[k] = spec[k];
   if (spec.target != null) node.selectorSet = targetToSelectorSet(spec.target);
   else if (spec.selectorSet) node.selectorSet = spec.selectorSet;
   if (TARGET_ACTIONS.has(action) && !node.selectorSet && !(action === 'extract')) throw new Error(`A "${action}" step needs a target.`);
@@ -131,7 +131,7 @@ export function editFlow(input, op) {
       node.selectorSet = targetToSelectorSet(changes.target);
       delete node.selector;
     }
-    for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems']) {
+    for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']) {
       if (changes[k] === undefined) continue;
       if (changes[k] === null || changes[k] === '') delete node[k];
       else node[k] = changes[k];

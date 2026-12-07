@@ -2,6 +2,7 @@
 // login -> dashboard -> new order form (text, select, checkbox) -> orders list.
 import http from 'node:http';
 import net from 'node:net';
+import { makePdf, makeXlsx } from './files.mjs';
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head>
 <body><header><nav><a href="/dashboard">Dashboard</a> <a href="/orders">Orders</a> <a href="/customers">Customers</a> <a href="/notes">Notes</a></nav></header><main><h1>${title}</h1>${body}</main></body></html>`;
@@ -9,7 +10,7 @@ const page = (title, body) => `<!doctype html><html lang="en"><head><meta charse
 export function startFixtureSite(port = 0) {
   const orders = [];
   const customers = [];
-  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false, payIgnoresErrors: false, cartNoErrorText: false, cartDelayMs: 0 };
+  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false, payIgnoresErrors: false, cartNoErrorText: false, cartDelayMs: 0, invoiceWrongTotal: false };
   // ui.banner: a big banner on the dashboard (screenshot tests); mail.port: SMTP server sign-up mail goes to
   const mail = { port: 0, sent: [] };
   // a product catalogue to scrape: 12 products, 4 per page, each with a detail page
@@ -26,6 +27,8 @@ export function startFixtureSite(port = 0) {
   const userOf = (req) => sessions.get(/(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie || '')?.[1]) || null;
   const notes = [];
   const uploads = [];
+  // quotes (0.11.0): staff ask for one, an admin approves it, staff download the invoice
+  const quotes = [];
   const readBody = (req) => new Promise((r) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => r(Buffer.concat(c))); });
   const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const customerForm = (msg = '', v = {}) => ui.redesign ? page('New customer', `${msg ? `<p role="alert" class="error">${esc(msg)}</p>` : ''}<form action="/customers/create" method="get" class="cf-v2">
@@ -257,12 +260,73 @@ export function startFixtureSite(port = 0) {
       res.writeHead(i >= 0 ? 204 : 404); return res.end();
     }
     if (url.pathname === '/orders') {
-      return send(page('Orders', `<ul id="orders">${orders.map(o => `<li class="order">${o.customer} - ${o.plan}${o.rush ? ' - rush' : ''}</li>`).join('')}</ul>`));
+      return send(page('Orders', `<ul id="orders">${orders.map(o => `<li class="order">${o.customer} - ${o.plan}${o.rush ? ' - rush' : ''}</li>`).join('')}</ul>
+        <p><a href="/orders/export.csv">Export CSV</a> <a href="/orders/export.xlsx">Export Excel</a> <button id="json">Export JSON</button></p>
+        <script>document.getElementById('json').onclick = async () => { const r = await fetch('/api/orders'); const b = new Blob([await r.text()], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'orders.json'; document.body.appendChild(a); a.click(); a.remove(); };</script>`));
+    }
+    if (url.pathname === '/api/orders') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(orders)); }
+    if (url.pathname === '/orders/export.csv') {
+      res.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="orders.csv"' });
+      return res.end(['Customer,Plan,Rush', ...orders.map((o) => `"${o.customer}",${o.plan},${o.rush ? 'yes' : 'no'}`)].join('\r\n'));
+    }
+    if (url.pathname === '/orders/export.xlsx') {
+      res.writeHead(200, { 'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'content-disposition': 'attachment; filename="orders.xlsx"' });
+      return res.end(makeXlsx([['Customer', 'Plan', 'Rush'], ...orders.map((o) => [o.customer, o.plan, o.rush ? 'yes' : 'no'])]));
+    }
+    // --- quotes: two users (staff ask, admin approves), a live status and an invoice PDF
+    const quoteRow = (q) => `<li id="quote-${q.id}">${q.id} ${esc(q.item)} x ${q.qty}: <span class="status">${q.status}</span>${q.status === 'Approved' ? ` <a href="/quotes/${q.id}/invoice.pdf">Download invoice ${q.id}</a>` : ''}</li>`;
+    if (url.pathname === '/quotes/new') {
+      if (!userOf(req)) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      return send(page('New quote', `<form id="qf"><label for="item">Item</label><input id="item"><label for="qty">Quantity</label><input id="qty" type="number"><button type="submit">Request quote</button></form><p id="qstatus" role="status"></p><a href="/quotes">My quotes</a>
+        <script>document.getElementById('qf').onsubmit = async (e) => { e.preventDefault(); const r = await fetch('/api/quotes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ item: item.value, qty: Number(qty.value) }) }); const q = await r.json(); document.getElementById('qstatus').textContent = 'Quote ' + q.id + ' requested'; };</script>`));
+    }
+    if (url.pathname === '/quotes') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      return send(page('My quotes', `<ul id="quotes">${quotes.filter((q) => q.by === u.email).map(quoteRow).join('')}</ul>
+        <script>setInterval(async () => { const r = await fetch('/api/quotes'); if (!r.ok) return; const list = await r.json(); const html = list.map((q) => '<li id="quote-' + q.id + '">' + q.id + ' ' + q.item + ' x ' + q.qty + ': <span class="status">' + q.status + '</span>' + (q.status === 'Approved' ? ' <a href="/quotes/' + q.id + '/invoice.pdf">Download invoice ' + q.id + '</a>' : '') + '</li>').join(''); const ul = document.getElementById('quotes'); if (ul.dataset.html !== html) { ul.dataset.html = html; if (ul.innerHTML.replace(/&amp;/g, '&') !== html) ul.innerHTML = html; } }, 400);</script>`));
+    }
+    if (url.pathname === '/api/quotes' && req.method === 'POST') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(401); return res.end(); }
+      const b = JSON.parse(String(await readBody(req)) || '{}');
+      const q = { id: `Q-${quotes.length + 1}`, item: String(b.item || ''), qty: Number(b.qty) || 1, by: u.email, status: 'Pending' };
+      quotes.push(q);
+      res.writeHead(201, { 'content-type': 'application/json' }); return res.end(JSON.stringify(q));
+    }
+    if (url.pathname === '/api/quotes') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(401); return res.end(); }
+      res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(quotes.filter((q) => q.by === u.email)));
+    }
+    if (url.pathname === '/admin/quotes') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      if (u.role !== 'admin') return send(page('Forbidden', '<p>Access denied: admins only.</p>'), 403);
+      return send(page('Quotes to approve', `<ul>${quotes.filter((q) => q.status === 'Pending').map((q) => `<li>${q.id} ${esc(q.item)} x ${q.qty} from ${esc(q.by)} <button data-id="${q.id}">Approve ${q.id}</button></li>`).join('') || '<li>Nothing to approve</li>'}</ul><p id="astatus" role="status"></p>
+        <script>document.querySelectorAll('button[data-id]').forEach((b) => b.onclick = async () => { const r = await fetch('/api/quotes/' + b.dataset.id + '/approve', { method: 'POST' }); if (r.ok) { document.getElementById('astatus').textContent = 'Approved ' + b.dataset.id; b.closest('li').remove(); } });</script>`));
+    }
+    const ap = /^\/api\/quotes\/(Q-\d+)\/approve$/.exec(url.pathname);
+    if (ap && req.method === 'POST') {
+      const u = userOf(req);
+      const q = quotes.find((x) => x.id === ap[1]);
+      if (!u || u.role !== 'admin' || !q) { res.writeHead(403); return res.end(); }
+      q.status = 'Approved';
+      res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(q));
+    }
+    const inv = /^\/quotes\/(Q-\d+)\/invoice\.pdf$/.exec(url.pathname);
+    if (inv) {
+      const u = userOf(req);
+      const q = quotes.find((x) => x.id === inv[1]);
+      if (!u || !q || q.by !== u.email || q.status !== 'Approved') { res.writeHead(404); return res.end(); }
+      const total = (q.qty * 499 + (bugs.invoiceWrongTotal ? 1 : 0)).toFixed(2);
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': `attachment; filename="invoice-${q.id}.pdf"` });
+      return res.end(makePdf([`Invoice for quote ${q.id}`, `Item: ${q.item} x ${q.qty}`, `Total: Rs ${total}`, 'Thank you for your business']));
     }
     send(page('Not found', ''), 404);
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => {
-    resolve({ server, resets, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
+    resolve({ server, quotes, resets, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
   }));
 }
 

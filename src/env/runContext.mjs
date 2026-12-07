@@ -29,6 +29,9 @@ export function runContext(cwd, params = {}, flow = null, { resolveFlowPath } = 
     trace: params.trace || undefined,
     device: device || undefined,
     browser: browser || undefined,
+    // the flow's other users (0.11.0) sign in with these
+    freshSignIn: params.freshSignIn ? true : undefined,
+    resolveFlowPath: resolveFlowPath || undefined,
   };
   const startUrl = (f) => {
     const u = f?.startUrl || f?.steps?.find((s) => s.url)?.url;

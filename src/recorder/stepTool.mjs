@@ -13,8 +13,92 @@ import { inboxConfig, runEmailStep } from '../inbox/inbox.mjs';
 import { readEnvConfig } from '../env/environments.mjs';
 import { loadScraper } from '../scrape/store.mjs';
 import { runScraper } from '../scrape/run.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { runDir as recorderDir } from './recorder.mjs';
+import { readFileContent, checkFile, contentPreview, namePattern, notableLines } from '../files/read.mjs';
 
-export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'email', 'scrape', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision'];
+export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'email', 'scrape', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision', 'switch_user'];
+
+/** The checks of a download step, from automation_step's "download" (true or { contains, rows, ... }). */
+export function downloadSpec(d) {
+  if (!d || typeof d !== 'object') return {};
+  const out = {};
+  for (const k of ['name', 'type', 'minBytes', 'contains', 'notContains', 'rows', 'columns', 'sheet', 'extract', 'timeoutSec']) if (d[k] !== undefined && d[k] !== null && d[k] !== '') out[k] = d[k];
+  if (typeof out.contains === 'string') out.contains = [out.contains];
+  if (typeof out.notContains === 'string') out.notContains = [out.notContains];
+  return out;
+}
+
+/** A user's sign-in in this browser for the site: its cookies, local storage and page. */
+async function saveUserState(page, file) {
+  let origin = null;
+  try { origin = new URL(page.url()).origin; } catch {}
+  const cookies = origin ? await page.context().cookies(origin).catch(() => []) : [];
+  let local = [];
+  try { local = await page.evaluate(() => Object.entries(localStorage)); } catch {}
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ origin, url: page.url(), cookies, localStorage: local }), { encoding: 'utf8', mode: 0o600 });
+}
+
+async function restoreUserState(page, st) {
+  const ctx = page.context();
+  if (st.origin) {
+    const host = new URL(st.origin).hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await ctx.clearCookies({ domain: new RegExp(`(^|\\.)${host}$`) }).catch(() => ctx.clearCookies());
+  }
+  if (st.cookies?.length) await ctx.addCookies(st.cookies);
+  if (st.origin) {
+    await page.goto(st.origin, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    await page.evaluate((entries) => { try { localStorage.clear(); for (const [k, v] of entries) localStorage.setItem(k, v); } catch {} }, st.localStorage || []).catch(() => {});
+  }
+}
+
+/**
+ * switch_user: go on as another user (a role) in the same browser. While recording, the steps
+ * after it run as that user on replay (in a browser of their own, signed in at the same time).
+ * Each user's sign-in is kept for this recording, so switching back is quick.
+ */
+async function switchUser(page, params, { rec, recording, cwd }) {
+  const want = String(params.actor || params.value || '').trim();
+  if (!want) throw new Error('switch_user needs "actor": a role (automation_roles), or "main" for the user the recording started as.');
+  const mainName = rec?.role || 'main';
+  const target = want === 'main' || want === mainName ? 'main' : want;
+  const current = (recording ? rec.actor : null) || 'main';
+  const dir = path.join(recorderDir(), 'actors', recording ? rec.id : 'adhoc');
+  if (target === current) return { actor: target, how: 'already', url: page.url() };
+  if (recording) await announce(page, { action: 'actor', phase: 'begin', timestamp: Date.now(), source: 'agent' }, false);
+  await saveUserState(page, path.join(dir, `${current}.json`));
+  let how;
+  const snap = path.join(dir, `${target}.json`);
+  if (fs.existsSync(snap)) {
+    const st = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    await restoreUserState(page, st);
+    if (!params.url && st.url) await page.goto(st.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    how = 'kept';
+  } else if (target === 'main') {
+    throw new Error('The first user\'s sign-in was not kept; switch to a role instead.');
+  } else {
+    const { prepareRole } = await import('../env/roles.mjs');
+    const { resolveFlowPath } = await import('../tools.mjs');
+    let origin = null;
+    try { origin = new URL(page.url()).origin; } catch {}
+    const r = await prepareRole({ page, context: page.context() }, cwd, { role: target, env: null, origin, fresh: !!params.freshSignIn, resolveFlowPath });
+    if (!r.ok) throw new Error(r.error);
+    how = r.how;
+  }
+  if (params.url) await page.goto(typed0(params.url, cwd), { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+  const url = page.url();
+  if (recording) {
+    // the recorder script was put in again by the page loads; this marker ends the pause
+    await page.waitForTimeout(300);
+    await announce(page, { action: 'actor', phase: 'end', actor: target === 'main' ? null : target, url: params.url || url, title: await page.title().catch(() => ''), timestamp: Date.now(), source: 'agent' }, false);
+  }
+  return { actor: target, how, url };
+}
+
+const typed0 = (v, cwd) => resolveValue(String(v ?? ''), { vars: readVars(cwd) });
 
 function pickPage(session, url) {
   let pages = [];
@@ -105,6 +189,9 @@ export async function performStep(params = {}, context = {}) {
   let outcome;
   let extracted;
   let dialogNode = null;
+  let dl = null;
+  let switched = null;
+  let fileInfo = null;
   const cwd = context.cwd || process.cwd();
   const vars = readVars(cwd);
   // {{var:name}} in a value: typed resolved, recorded as written (so replays use the variable)
@@ -120,14 +207,33 @@ export async function performStep(params = {}, context = {}) {
         try { if (want.accept !== false) await d.accept(want.text != null ? String(want.text) : undefined); else await d.dismiss(); } catch {}
       });
     }
+    // this action downloads a file: listen for it before acting (checks: params.download)
+    const wantDownload = params.download != null && params.download !== false && ['click', 'press', 'goto'].includes(action);
+    if (wantDownload) {
+      dl = { spec: downloadSpec(params.download), href: null };
+      dl.wait = page.waitForEvent('download', { timeout: (Number(dl.spec.timeoutSec) || 30) * 1000 }).then((d) => d, (e) => e);
+      base.download = dl.spec;
+    }
+    if (params.actor && action !== 'switch_user') throw new Error('To act as another user, first call automation_step { action: "switch_user", actor }.');
     switch (action) {
+      case 'switch_user': {
+        switched = await switchUser(page, params, { rec, recording, cwd });
+        recorded = recording && switched.how !== 'already';
+        node = { action: 'switch_user', label: switched.actor === 'main' ? 'Back to the first user' : `Switch to ${switched.actor}` };
+        break;
+      }
       case 'goto': {
         let url = params.url || params.value;
         if (!url) throw new Error('goto needs "url".');
         if (!/^https?:\/\//i.test(url) && !url.startsWith('file://') && url !== 'about:blank') url = 'https://' + url;
         node = { ...base, url, description: base.description || `Navigate to ${url}` };
         recorded = await announce(page, node, false);
-        await page.goto(typed(url), { waitUntil: 'domcontentloaded', timeout: 30000 });
+        try {
+          await page.goto(typed(url), { waitUntil: 'domcontentloaded', timeout: 30000 });
+        } catch (e) {
+          if (!dl || !/Download is starting|ERR_ABORTED/i.test(String(e.message))) throw e;
+          dl.href = typed(url);
+        }
         break;
       }
       case 'extract': {
@@ -224,6 +330,7 @@ export async function performStep(params = {}, context = {}) {
         if ((action === 'fill' || action === 'select') && params.exportAs) node.exportAs = String(params.exportAs);
         if (action === 'upload') node.files = (Array.isArray(params.files) ? params.files : [params.files || params.value]).filter(Boolean).map(String);
         if (!node.label) node.label = defaultLabel(node);
+        if (dl && action === 'click') dl.href = await loc.evaluate((el) => { const a = el.closest('a[href]'); return a && !/^(blob:|javascript:|data:)/.test(a.href) ? a.href : null; }).catch(() => null);
         recorded = await announce(page, node, true);
         if (action === 'click') await robustClick(page, loc, { timeout });
         else if (action === 'fill') await robustFill(loc, typed(params.value), { timeout });
@@ -274,6 +381,7 @@ export async function performStep(params = {}, context = {}) {
         break;
       }
     }
+    if (dl) fileInfo = await takeDownload(page, dl, cwd, recording ? rec.steps || [] : []);
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(300);
     if (dialogNode) await announce(page, dialogNode, false);
@@ -295,11 +403,56 @@ export async function performStep(params = {}, context = {}) {
   if (action === 'scrape') parts.push(`Scraped ${extracted}.`);
   if (action === 'email') parts.push(`${node?.name} = "${extracted}" (use it as {{var:${node?.name}}})`);
   if (dialogNode) parts.push(`Dialog: ${dialogNode.description}`);
+  if (switched) parts.push(switched.how === 'already' ? `Already acting as ${switched.actor === 'main' ? 'the first user' : switched.actor}.` : `Now acting as ${switched.actor === 'main' ? 'the first user' : switched.actor} (${switched.how === 'kept' ? 'their sign-in from earlier in this recording' : switched.how === 'saved' ? 'the saved sign-in' : switched.how === 'signed-in' ? 'signed in with the role\'s sign-in flow' : switched.how}).${recording ? ' The steps you record now run as this user; on replay each user has a browser of their own, signed in at the same time.' : ''}`);
+  if (fileInfo) {
+    parts.push(`Downloaded ${fileInfo.content.name} → ${fileInfo.rel}`);
+    parts.push(contentPreview(fileInfo.content, { lines: 8 }));
+    const bad = fileInfo.checks.filter((c) => !c.ok);
+    if (fileInfo.checks.length) parts.push(`Checks: ${fileInfo.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.detail}`).join('; ')}`);
+    if (!Object.keys(fileInfo.spec).some((k) => ['contains', 'rows', 'columns'].includes(k))) {
+      const lines = notableLines(fileInfo.content, 3);
+      parts.push(`No content checks yet. Add some with automation_flow_edit { op: "update", node, changes: { download: { contains: [${lines.map((l) => JSON.stringify(l)).join(', ')}]${fileInfo.content.rows ? `, rows: { min: 1 }` : ''} } } } (use {{var:x}} or {{node:id}} for values that change every run).`);
+    }
+    if (bad.length) {
+      parts.push('The file did not pass its checks. The step is recorded with them: change them with automation_flow_edit if they are wrong.');
+      return { ok: false, text: parts.join('\n'), data: { action, label, recorded, url: where, download: { file: fileInfo.rel, name: fileInfo.content.name, type: fileInfo.content.type, checks: fileInfo.checks } } };
+    }
+  }
   parts.push(`Page now: ${where}`);
   if (!recording) parts.push('(No recording is running, so this step was not saved. Start one with automation_record_start.)');
   return {
     ok: true,
     text: parts.join('\n'),
-    data: { action, label, recorded, outcome, value: extracted, dialog: dialogNode || undefined, url: where, title: await page.title().catch(() => '') },
+    data: { action, label, recorded, outcome, value: extracted, dialog: dialogNode || undefined, url: where, title: await page.title().catch(() => ''), actor: switched?.actor, download: fileInfo ? { file: fileInfo.rel, name: fileInfo.content.name, type: fileInfo.content.type, size: fileInfo.content.size, pages: fileInfo.content.pages, rows: fileInfo.content.rows ? fileInfo.content.rows.length - 1 : undefined, checks: fileInfo.checks, suggested: notableLines(fileInfo.content, 5) } : undefined },
   };
+}
+
+/** The file a step downloaded: saved under automation/downloads/, read and checked. */
+async function takeDownload(page, dl, cwd, recSteps = []) {
+  const got = await dl.wait;
+  const dir = path.join(cwd, 'automation', 'downloads');
+  fs.mkdirSync(dir, { recursive: true });
+  let name;
+  let file;
+  if (got && !(got instanceof Error)) {
+    name = got.suggestedFilename() || 'download';
+    file = path.join(dir, `${Date.now()}-${name.replace(/[^\w.\- ]+/g, '_')}`);
+    await got.saveAs(file);
+  } else if (dl.href) {
+    // the browser did not report a download: fetch the link with the page's sign-in
+    const resp = await page.context().request.get(dl.href, { timeout: 30000 });
+    if (!resp.ok()) throw new Error(`The file link answered ${resp.status()}`);
+    const cd = resp.headers()['content-disposition'] || '';
+    name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/i.exec(cd) || /filename="?([^";]+)"?/i.exec(cd) || [])[1] || path.basename(new URL(dl.href).pathname) || 'download');
+    file = path.join(dir, `${Date.now()}-${name.replace(/[^\w.\- ]+/g, '_')}`);
+    fs.writeFileSync(file, await resp.body());
+  } else {
+    throw new Error(`No file was downloaded within ${Number(dl.spec.timeoutSec) || 30} s.`);
+  }
+  const content = readFileContent(file, { name });
+  if (!dl.spec.name) dl.spec.name = namePattern(name);
+  // {{var:x}} and {{node:id}} in the checks: this recording's values (the step keeps the placeholders)
+  const fill = (t) => typed0(String(t).replace(/\{\{node:([^}]+)\}\}/g, (m, id) => recSteps.find((x) => x.id === id)?.value ?? m), cwd);
+  const now = { ...dl.spec, contains: [].concat(dl.spec.contains || []).map(fill), notContains: [].concat(dl.spec.notContains || []).map(fill) };
+  return { file, rel: path.relative(cwd, file), content, checks: checkFile(content, now), spec: dl.spec };
 }

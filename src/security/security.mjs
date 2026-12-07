@@ -107,7 +107,7 @@ export function createSecurityChecker({ cwd, flow, runId, runDir, options = {} }
   const checkedSites = new Set();
   const checkedPages = new Set();
   const seenRules = new Map(); // scopeKey → Set(rule)
-  let page = null;
+  const pages = new Set();
   const onResponse = async (resp) => {
     try {
       const type = resp.request().resourceType();
@@ -136,8 +136,8 @@ export function createSecurityChecker({ cwd, flow, runId, runDir, options = {} }
       if (closed) { /* a fixed issue verified (or an open one passing): nothing to report */ }
     }
   };
-  async function check(nodeId, label) {
-    if (!on || !page) return;
+  async function check(page, nodeId, label) {
+    if (!on || !page || typeof page.url !== 'function') return;
     const url = page.url();
     if (!/^https?:/.test(url)) return;
     let origin;
@@ -165,18 +165,21 @@ export function createSecurityChecker({ cwd, flow, runId, runDir, options = {} }
   }
   return {
     on,
+    // every page of the run (the other users' pages too, 0.11.0)
     attach(p) {
-      page = p;
-      if (on && p && typeof p.on === 'function') p.on('response', onResponse);
+      if (!on || !p || typeof p.on !== 'function' || pages.has(p)) return;
+      pages.add(p);
+      p.on('response', onResponse);
     },
     detach() {
-      if (on && page && typeof page.off === 'function') page.off('response', onResponse);
+      for (const p of pages) if (typeof p.off === 'function') p.off('response', onResponse);
+      pages.clear();
     },
     async afterStep(p, step, { changedPage }) {
-      if (on && changedPage) await check(step.id, step.label).catch(() => {});
+      if (on && changedPage) await check(p, step.id, step.label).catch(() => {});
     },
     async finish(p, lastNode) {
-      if (on) await check(lastNode?.id || 'end', lastNode?.label || 'end').catch(() => {});
+      if (on) await check(p, lastNode?.id || 'end', lastNode?.label || 'end').catch(() => {});
     },
     summary() {
       return on ? { security: { sites: [...checkedSites], pages: [...checkedPages].length, findings }, securityIssues: issues } : {};

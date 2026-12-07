@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compileFlowToSpec } from '../runner/compiler.mjs';
-import { ensureFlowGraph } from '../flow/graph.mjs';
+import { ensureFlowGraph, defaultLabel } from '../flow/graph.mjs';
+import { targetToSelectorSet } from '../flow/edit.mjs';
 import { runFlow } from '../runner/executor.mjs';
 import { getBrowserSession, closeSession } from '../cdp/session.mjs';
 import { runContext, cleanOpts } from '../env/runContext.mjs';
@@ -349,7 +350,14 @@ export function createFlow(cwd, { featureId, name, description = '', steps = [],
   const flowDir = path.resolve(cwd, 'automation', 'features', featureSlug, flowSlug);
   fs.mkdirSync(flowDir, { recursive: true });
 
-  const initialSteps = Array.isArray(steps) && steps.length > 0 ? steps : (
+  // a step given with a target ("text=Save", { role, name }) gets the selectors replays use
+  const withTargets = (list) => list.map((s) => {
+    if (!s || s.target == null || s.selectorSet) return s;
+    const n = { ...s, selectorSet: targetToSelectorSet(s.target) };
+    if (!s.label) n.label = defaultLabel({ ...n, label: undefined });
+    return n;
+  });
+  const initialSteps = Array.isArray(steps) && steps.length > 0 ? withTargets(steps) : (
     url ? [{ action: 'goto', url, description: `Navigate to ${url}`, timestamp: Date.now() }] : []
   );
 

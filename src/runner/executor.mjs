@@ -21,6 +21,8 @@ import { requestPattern } from '../recorder/recorder.mjs';
 import { writeRunReport } from '../report/report.mjs';
 import { createSecurityChecker } from '../security/security.mjs';
 import { startRecording } from './recording.mjs';
+import { createActorPool, actorOf } from './actors.mjs';
+import { readFileContent, checkFile, contentPreview, notableLines } from '../files/read.mjs';
 
 /**
  * Requests saved on a node while recording (POST/PUT/PATCH/DELETE after the action) must happen
@@ -74,6 +76,7 @@ async function capturePageMessages(page) {
   }).catch(() => []);
 }
 
+const ACTION_SETTLE = new Set(['click', 'press', 'select', 'check', 'uncheck', 'dialog', 'goto', 'navigate']);
 const RESULT_CHECK_ACTIONS = new Set(['goto', 'navigate', 'click', 'press', 'select', 'check', 'uncheck', 'drag', 'dialog']);
 
 /** After an action that changed the page while recording, wait until replay reaches the same page. */
@@ -200,7 +203,9 @@ export async function runFlow(session, flowInput, options = {}) {
   const heals = [];
   const scrapes = [];
 
-  const { page } = session || {};
+  // the flow's own user's page; a step of another user (step.actor) runs on that user's page
+  const mainPage = session?.page || null;
+  let page = mainPage;
   if (typeof page?.bringToFront === 'function') {
     await page.bringToFront().catch(() => {});
   }
@@ -212,10 +217,22 @@ export async function runFlow(session, flowInput, options = {}) {
   let retryState = { at: -1, n: 0, errors: [] };
 
   // Initialize CDP Flight Recorder Telemetry
-  const recorder = new FlightRecorder(page, {
+  const mainRecorder = new FlightRecorder(page, {
     maskCredentials: options.maskCredentials !== false,
   });
-  recorder.start();
+  mainRecorder.start();
+  let recorder = mainRecorder;
+  const recorders = [mainRecorder];
+  // other users of the flow (0.11.0, src/runner/actors.mjs): their own signed-in browser contexts
+  const mainRole = options.role || flow.role || null;
+  const actorPool = steps.some((s) => actorOf(s, mainRole)) ? createActorPool({ session, cwd: options.cwd || process.cwd(), flow, options }) : null;
+  const actorState = new Map();
+  // files the flow downloads (0.11.0, src/files/read.mjs), kept in the run folder and checked
+  const downloads = [];
+  // probe: what each page shows before and after each step (test strength, src/quality/strength.mjs)
+  const probe = [];
+  // sabotage: server calls are broken to see whether the flow notices (the checks stay on)
+  const sabotage = options.faultsMode === 'sabotage';
 
   // Setup Run Persistence Directories
   const cwd = options.cwd || process.cwd();
@@ -304,6 +321,11 @@ export async function runFlow(session, flowInput, options = {}) {
     await page.route(faultUrl, faultRoute);
     page.on('pageerror', onPageError);
   }
+  // the value a node typed in this run (for {{node:id}} in emails and download checks)
+  const nodeValueOf = (id) => {
+    const used = [...dataUsed].reverse().find((d) => d.nodeId === id);
+    return used ? used.value : plan.values[id]?.value ?? getNode(flow, id)?.value;
+  };
   /** What the page shows: its text lines, a loading sign, a blank page. */
   const pageState = async () => {
     try {
@@ -394,6 +416,34 @@ export async function runFlow(session, flowInput, options = {}) {
     const stepStartTime = Date.now();
     lastStepStart = stepStartTime;
 
+    // the user this step runs as: the flow's own (main page) or another one (their own context)
+    const who = actorPool ? actorOf(rawStep, mainRole) : null;
+    let actorFail = null;
+    let actorFirst = false;
+    if (who) {
+      let a = actorState.get(who);
+      if (!a) {
+        try {
+          const s = await actorPool.get(who);
+          const rec = new FlightRecorder(s.page, { maskCredentials: options.maskCredentials !== false });
+          rec.start();
+          recorders.push(rec);
+          s.page.on('dialog', onDialog);
+          security.attach(s.page);
+          a = { session: s, recorder: rec };
+          actorState.set(who, a);
+          actorFirst = true;
+        } catch (e) {
+          actorFail = e;
+        }
+      }
+      page = a ? a.session.page : mainPage;
+      recorder = a ? a.recorder : mainRecorder;
+    } else {
+      page = mainPage;
+      recorder = mainRecorder;
+    }
+    const useFaults = faults.length > 0 && page === mainPage && !sabotage;
     recorder.setStep(stepIndex, { action: act, description: step.description });
     // per-step fixes for flaky steps: a longer wait for the element, waiting for the page first
     const stepTimeout = Number(rawStep.timeoutMs) > 0 ? Number(rawStep.timeoutMs) : baseTimeout;
@@ -406,7 +456,9 @@ export async function runFlow(session, flowInput, options = {}) {
 
     const beforeUrl = typeof page?.url === 'function' ? page.url() : null;
     const hitsBefore = faultHits.length;
-    const faultBefore = faults.length ? await pageState() : null;
+    const faultBefore = useFaults ? await pageState() : null;
+    const probeBefore = options.probe ? (await pageState()).lines : null;
+    let dlWait = null;
     let stepError = null;
     let layerUsed = '';
     let healed = false;
@@ -416,6 +468,11 @@ export async function runFlow(session, flowInput, options = {}) {
     let aiDiagnosis = null;
 
     try {
+      if (actorFail) throw actorFail;
+      // another user's first step that is not a page visit: open the page it was recorded on
+      if (actorFirst && act !== 'goto' && act !== 'navigate' && rawStep.page?.url && page) {
+        await page.goto(resolveValue(rawStep.page.url, { inputs, secrets, vars }), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      }
       if (missingSecret) {
         const v = /\{\{var:([^}]+)\}\}/.exec(step.value);
         if (v) throw new Error(`Missing value: variable "${v[1]}" is not set. Run the flow that sets it first (a fill with exportAs "${v[1]}" or an extract step), or pass it in inputs.`);
@@ -428,6 +485,10 @@ export async function runFlow(session, flowInput, options = {}) {
         dialogPolicy = nextNode && nextNode.action === 'dialog' ? { accept: nextNode.accept !== false, text: nextNode.text } : null;
         if (dialogPolicy) dialogSeen = null;
       }
+      // this action downloads a file: listen for it before acting
+      if (rawStep.download && page && typeof page.waitForEvent === 'function') {
+        dlWait = page.waitForEvent('download', { timeout: (Number(rawStep.download.timeoutSec) || 30) * 1000 }).then((d) => d, (e) => e);
+      }
       switch (act) {
         case 'goto':
         case 'navigate': {
@@ -437,8 +498,13 @@ export async function runFlow(session, flowInput, options = {}) {
               targetUrl = 'https://' + targetUrl;
             }
             if (page) {
-              await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-              await checkStepResult(page, step, Number(rawStep.resultTimeoutMs) || 10000);
+              try {
+                await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+                await checkStepResult(page, step, Number(rawStep.resultTimeoutMs) || 10000);
+              } catch (e) {
+                // a link to a file: the browser downloads it instead of opening a page
+                if (!dlWait || !/Download is starting|ERR_ABORTED/i.test(String(e.message))) throw e;
+              }
             }
           }
           break;
@@ -718,7 +784,38 @@ export async function runFlow(session, flowInput, options = {}) {
         }
       }
 
-      if (faults.length) {
+      if (dlWait) {
+        const got = await dlWait;
+        dlWait = null;
+        if (!got || got instanceof Error) throw new Error(`Expected a file to download, but none came within ${Number(rawStep.download.timeoutSec) || 30} s`);
+        const failure = await got.failure().catch(() => null);
+        if (failure) throw new Error(`The download of ${got.suggestedFilename()} failed: ${failure}`);
+        const name = got.suggestedFilename() || 'download';
+        const file = path.join(runDir, 'downloads', `${stepIndex}-${name.replace(/[^\w.\- ]+/g, '_')}`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        await got.saveAs(file);
+        const content = readFileContent(file, { name });
+        const fill = (t) => resolveValue(String(t).replace(/\{\{node:([^}]+)\}\}/g, (m, id) => nodeValueOf(id) ?? m), { inputs, secrets, vars });
+        const want = step.download || {};
+        const expect = { ...want, contains: [].concat(want.contains || []).map(fill), notContains: [].concat(want.notContains || []).map(fill) };
+        const checks = checkFile(content, expect);
+        let extracted;
+        if (want.extract?.name) {
+          try {
+            extracted = extractFrom(content.text || '', want.extract.pattern);
+            vars[want.extract.name] = extracted;
+            varsSet[want.extract.name] = extracted;
+          } catch (e) {
+            checks.push({ what: 'extract', ok: false, detail: `Could not read ${want.extract.name} from the file: ${e.message}` });
+          }
+        }
+        downloads.push({ nodeId: rawStep.id, label: rawStep.label, actor: who || undefined, name, file: path.relative(cwd, file), size: content.size, type: content.type, pages: content.pages, rows: content.rows ? Math.max(0, content.rows.length - 1) : undefined, preview: contentPreview(content, { lines: 6 }), lines: notableLines(content, 3), checks, extracted });
+        layerUsed = `DOWNLOAD:${name}`.slice(0, 80);
+        step.value = name;
+        const bad = checks.filter((c) => !c.ok);
+        if (bad.length) throw new Error(`The downloaded file ${name}: ${bad.map((c) => c.detail).join('; ')}`);
+      }
+      if (useFaults) {
         await observeFault(rawStep, stepIndex, hitsBefore, faultBefore, beforeUrl);
         // the call failed and the page did not go on: no need to wait for the recorded next page
         const r = faultReactions.find((x) => x.stepIndex === stepIndex);
@@ -730,7 +827,7 @@ export async function runFlow(session, flowInput, options = {}) {
       }
       // the server calls this action made when recorded must happen again and succeed (not the
       // ones a broken-server test breaks on purpose)
-      const wantRequests = faults.length ? (rawStep.requests || []).filter((r) => !faults.some((f) => f.method === r.method && f.pattern === r.pattern)) : rawStep.requests;
+      const wantRequests = faults.length && !sabotage ? (rawStep.requests || []).filter((r) => !faults.some((f) => f.method === r.method && f.pattern === r.pattern)) : rawStep.requests;
       if (page && options.checkRequests !== false && Array.isArray(wantRequests) && wantRequests.length) {
         const all = recorder.getAllTelemetry?.().networkLogs || recorder.networkLogs || [];
         // a dialog's requests are sent while the action before it (that opened it) runs
@@ -791,7 +888,8 @@ export async function runFlow(session, flowInput, options = {}) {
         healingDetails: healingDetails || undefined,
         visual: checkInfo.visual,
         slow: checkInfo.slow,
-        value: act === 'extract' || act === 'email' ? step.value : undefined,
+        value: act === 'extract' || act === 'email' || rawStep.download ? step.value : undefined,
+        actor: who || undefined,
         shot,
         retries: retryState.n || undefined,
         retryErrors: retryState.n ? retryState.errors : undefined,
@@ -800,6 +898,14 @@ export async function runFlow(session, flowInput, options = {}) {
       };
 
       results.push(stepRecord);
+      if (probeBefore) {
+        // what the action led to: let a save and the page it opens finish first
+        if (ACTION_SETTLE.has(act) && page) {
+          await page.waitForTimeout(500).catch(() => {});
+          await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
+        }
+        probe.push({ nodeId: rawStep.id, stepIndex, action: act, actor: who || undefined, before: probeBefore, after: (await pageState()).lines });
+      }
 
       // Persist step telemetry
       try {
@@ -821,7 +927,7 @@ export async function runFlow(session, flowInput, options = {}) {
         });
       }
     } catch (err) {
-      if (faults.length) await observeFault(rawStep, stepIndex, hitsBefore, faultBefore, beforeUrl);
+      if (useFaults) await observeFault(rawStep, stepIndex, hitsBefore, faultBefore, beforeUrl);
       // a flaky-step fix: try again when the action did not happen (same page, nothing sent)
       if (rawStep.retry && retryState.n < Math.min(5, Number(rawStep.retry.times) || 0) && mayRetry(rawStep, act, err, beforeUrl, page, recorder.getStepTelemetry(stepIndex))) {
         retryState.n++;
@@ -892,6 +998,7 @@ export async function runFlow(session, flowInput, options = {}) {
         action: act,
         description: step.description,
         status: 'failed',
+        actor: who || undefined,
         pageUrl: typeof page?.url === 'function' ? page.url() : null,
         pageMessages,
         failedRequests,
@@ -953,17 +1060,18 @@ export async function runFlow(session, flowInput, options = {}) {
   }
   security.detach();
   const kept = recording ? await recording.stop({ keep: failedCount > 0 }).catch(() => null) : null;
-  recorder.stop();
-  if (page && typeof page.off === 'function') page.off('dialog', onDialog);
-  if (faults.length && page && typeof page.unroute === 'function') {
-    await page.unroute(faultUrl, faultRoute).catch(() => {});
-    page.off('pageerror', onPageError);
+  for (const r of recorders) r.stop();
+  if (mainPage && typeof mainPage.off === 'function') mainPage.off('dialog', onDialog);
+  if (faults.length && mainPage && typeof mainPage.unroute === 'function') {
+    await mainPage.unroute(faultUrl, faultRoute).catch(() => {});
+    mainPage.off('pageerror', onPageError);
   }
+  if (actorPool) await actorPool.close();
   try { saveVars(cwd, varsSet, { flowId: flow.id || flowSlug, runId, env: options.varsEnv }); } catch {}
 
   const durationMs = Date.now() - flowStartTime;
   const ok = failedCount === 0;
-  const allTelemetry = recorder.getAllTelemetry();
+  const allTelemetry = recorders.map((r) => r.getAllTelemetry()).reduce((a, t) => ({ totalNetworkCalls: a.totalNetworkCalls + t.totalNetworkCalls, failedNetworkCalls: a.failedNetworkCalls + t.failedNetworkCalls, totalConsoleErrors: a.totalConsoleErrors + t.totalConsoleErrors }), { totalNetworkCalls: 0, failedNetworkCalls: 0, totalConsoleErrors: 0 });
 
   const runSummary = {
     runId,
@@ -1004,6 +1112,9 @@ export async function runFlow(session, flowInput, options = {}) {
     trace: kept?.trace || undefined,
     baseUrl: options.baseUrl || undefined,
     role: options.role || undefined,
+    actors: actorState.size ? [...actorState.keys()] : undefined,
+    downloads: downloads.length ? downloads : undefined,
+    probe: options.probe ? probe : undefined,
     unexpectedDialogs: unexpectedDialogs.length ? unexpectedDialogs : undefined,
     faults: faults.length ? faults : undefined,
     faultHits: faults.length ? faultHits.length : undefined,
@@ -1012,7 +1123,7 @@ export async function runFlow(session, flowInput, options = {}) {
   };
 
   // Remember generated values (later runs avoid them) and turn failures into tracked issues.
-  try { rememberValues(cwd, flow.id || flowSlug, runSummary.dataUsed, { created: ok && !options.untilNode && !options.fromNode && options.overrideSource !== 'negative' }); } catch {}
+  try { rememberValues(cwd, flow.id || flowSlug, runSummary.dataUsed, { created: ok && !faults.length && !options.untilNode && !options.fromNode && options.overrideSource !== 'negative' }); } catch {}
   if (options.trackIssues !== false) {
     try { runSummary.issues = recordRunIssues(cwd, flow, runSummary); } catch (e) { runSummary.issues = { error: e.message }; }
     // what the checks found (screenshots, accessibility, speed) counts as the run's issues too
