@@ -414,3 +414,23 @@ Tests: `test/part10.test.mjs` (security rules, load against a local server with 
 hooks with secrets / stop / clean-up, Jira and Linear against a fake API incl. sync) and
 `test/e2e_10.test.mjs` (real Chrome: security of a flow and of a URL, recording + trace of a failed
 run in its report, hooks around runs and batches, a load test and a slow call, the page map).
+
+## Status of part 10 (2026-12-07)
+
+Version 0.11.0 (58 tools): two users in one test (step `actor`, a signed-in browser context per user,
+`switch_user` while recording, `automation_flow_join`, users in the report and the Playwright export),
+downloaded files read and checked (PDF, CSV, Excel, Word, JSON, text; no extra packages; checks on
+texts, rows, columns, name, type; `automation_file_check`), and test strength (`automation_test_strength`:
+a score from what each flow checks, always-true checks, suggested checks from a probe run, sabotage
+runs with failing saves and empty lists, `fix` to add the checks).
+
+Tests: `test/part11.test.mjs` (PDF / CSV / Excel / Word / JSON reading, download checks, strength
+findings and score, suggestions with stable test data, joining flows) and `test/e2e_11.test.mjs`
+(real Chrome: staff ask for a quote, an admin approves it in a browser of their own, the invoice PDF
+is checked and a wrong total fails; joined flows; CSV / Excel / blob downloads; a weak payment flow
+found by a sabotage run, its suggested check added, and then caught).
+
+Not done: the Playwright export does not check downloaded files (a comment says what Automation
+Studio checks); `switch_user` signs users in with the role's own sign-in flow in the user's browser
+(it clears that browser's cookies, like runs as a role); sabotage runs break only fetch / XHR calls
+(form posts that load a new page are not broken).

@@ -15,11 +15,13 @@ import { compareImages } from './runner/visual.mjs';
 import { auditPage } from './runner/audit.mjs';
 import { runDoctor } from './doctor.mjs';
 import { runContext, cleanOpts } from './env/runContext.mjs';
+import { prepareRole } from './env/roles.mjs';
 import { cutAfter } from './flow/edit.mjs';
 import { STUDIO_TOOL_DEFS, STUDIO_TOOL_NAMES, runStudioTool } from './studioTools.mjs';
 import { QA_TOOL_DEFS, QA_TOOL_NAMES, runQaTool } from './qaTools.mjs';
 import { OPS_TOOL_DEFS, OPS_TOOL_NAMES, runOpsTool, runAlert } from './opsTools.mjs';
 import { EXTRA_TOOL_DEFS, EXTRA_TOOL_NAMES, runExtraTool } from './extraTools.mjs';
+import { QUALITY_TOOL_DEFS, QUALITY_TOOL_NAMES, runQualityTool } from './qualityTools.mjs';
 import { readAlerts, sendAlert, sentText } from './alerts/alerts.mjs';
 import { writeBatchReport } from './report/report.mjs';
 import { batchFile } from './graph/project.mjs';
@@ -49,6 +51,7 @@ export const TOOL_DEFS = [
         flowName: { type: 'string', description: 'A descriptive name for the test flow (e.g. "login-flow", "checkout-journey")' },
         featureName: { type: 'string', description: 'Optional feature group name to assign this flow under' },
         featureId: { type: 'string', description: 'Optional feature group ID to assign this flow under' },
+        role: { type: 'string', description: 'Record as this role (automation_roles): the browser is signed in as it first, and the flow runs as it. To have another user do some of the steps, use automation_step { action: "switch_user", actor } while recording.' },
         branchOf: {
           type: 'object',
           description: 'Record a branch of an existing flow instead of a new flow: { flow, node, when: "yes" | "no" | "next" }. Get the browser to that node first (automation_flow_run with untilNode). url is then optional. Record again from a node: { flow, node, replace: true }: the steps after the node are replaced by the new recording; the flow is replayed up to the node first (prepare: false to skip that).',
@@ -73,7 +76,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'automation_step',
-    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. scrape (scraper, minItems?): read data with a saved scraper on this page (the data is kept with its history). email (extract: "code" | "link" | a regex, name, subject?, to?): wait for an email in the test inbox (automation_inbox) to the address typed earlier in the flow and read a one-time code or a sign-up link from it (a link is opened unless open: false). Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}.',
+    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. scrape (scraper, minItems?): read data with a saved scraper on this page (the data is kept with its history). email (extract: "code" | "link" | a regex, name, subject?, to?): wait for an email in the test inbox (automation_inbox) to the address typed earlier in the flow and read a one-time code or a sign-up link from it (a link is opened unless open: false). Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}. switch_user (actor, url?): go on as another user (a role, or "main" for the user the recording started as); the steps after it run as that user, and on replay each user has a browser of their own, signed in at the same time (e.g. a buyer asks for a quote, an admin approves it, the buyer sees it approved). download (on click, press or goto: true, or checks { contains: [texts], notContains, rows: { min, max }, columns: [names], name: "invoice-*.pdf", type: "pdf"|"csv"|"xlsx"|..., extract: { name, pattern } }): the action downloads a file (PDF, CSV, Excel, Word, JSON, text); it is saved, read, and checked on every replay. The result shows what the file says, to choose the checks.',
     parameters: {
       type: 'object',
       properties: {
@@ -103,6 +106,8 @@ export const TOOL_DEFS = [
         frame: { description: 'The iframe the element is in: a CSS selector of the iframe ("#payment"), its name, or part of its URL' },
         dialog: { description: 'A browser dialog (alert/confirm/prompt) this action opens: "accept" (default when given), "dismiss", or { accept, text } for a prompt' },
         timeoutMs: { type: 'number', description: 'How long to wait for the element (default 10000)' },
+        actor: { type: 'string', description: 'switch_user only: the role to act as next ("main": the first user)' },
+        download: { description: 'click / press / goto: the action downloads a file. true, or the checks to make on it: { contains, notContains, rows, columns, name, type, sheet, minBytes, extract: { name, pattern }, timeoutSec }. Texts may use {{var:x}} and {{node:id}} (a value typed earlier in this run).' },
       },
       required: ['action'],
     },
@@ -373,10 +378,11 @@ export const TOOL_DEFS = [
   ...QA_TOOL_DEFS,
   ...OPS_TOOL_DEFS,
   ...EXTRA_TOOL_DEFS,
+  ...QUALITY_TOOL_DEFS,
   ...SCRAPE_TOOL_DEFS,
 ];
 
-function resolveFlowPath(cwd, input) {
+export function resolveFlowPath(cwd, input) {
   if (!input) return null;
 
   // Direct path
@@ -459,6 +465,9 @@ export async function runTool(name, params = {}, context = {}) {
   if (SCRAPE_TOOL_NAMES.has(name)) {
     return runScrapeTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
   }
+  if (QUALITY_TOOL_NAMES.has(name)) {
+    return runQualityTool(name, params, cwd, { resolveFlowPath, onProgress: context.onProgress, runTool: (n, p) => runTool(n, p, context) });
+  }
   if (EXTRA_TOOL_NAMES.has(name)) {
     return runExtraTool(name, params, cwd, { resolveFlowPath, onProgress: context.onProgress, runTool: (n, p) => runTool(n, p, context) });
   }
@@ -496,7 +505,21 @@ export async function runTool(name, params = {}, context = {}) {
         return { ok: false, text: 'Missing required parameter "url" (or "branchOf" to record a branch of a saved flow).' };
       }
 
+      // record as a role: sign the browser in first (its saved sign-in, or its sign-in flow)
+      if (params.role && !branchOf) {
+        let session;
+        try {
+          session = await getBrowserSession({ persistent: true });
+          let origin = null;
+          try { origin = new URL(/^https?:/i.test(params.url) ? params.url : `https://${params.url}`).origin; } catch {}
+          const r = await prepareRole(session, cwd, { role: params.role, env: null, origin, fresh: !!params.freshSignIn, resolveFlowPath });
+          if (!r.ok) return { ok: false, text: `Could not sign in as ${params.role} to record: ${r.error}` };
+        } finally {
+          if (session && !session.isCdp) await closeSession(session).catch(() => {});
+        }
+      }
       const res = await startRecordingDaemon({
+        role: branchOf ? null : params.role || null,
         flowName: params.flowName || params.name || (branchOf ? path.basename(path.dirname(branchOf.flowFile)) : `flow-${Date.now()}`),
         startUrl: params.url,
         cwd,
@@ -808,7 +831,7 @@ export async function runTool(name, params = {}, context = {}) {
         }
         return {
           ok: res.ok,
-          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${hookNotes.length ? `\nTest data: ${hookNotes.join(' · ')}` : ''}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
+          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${hookNotes.length ? `\nTest data: ${hookNotes.join(' · ')}` : ''}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}${res.actors?.length ? `\nOther users: ${res.actors.join(', ')} (each in a browser of their own)` : ''}${(res.downloads || []).map((d) => `\nDownloaded ${d.name} (${d.type}${d.pages ? `, ${d.pages} page(s)` : ''}${d.rows != null ? `, ${d.rows} row(s)` : ''}) → ${d.file}${d.checks.length ? `: ${d.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.detail}`).join('; ')}` : ''}`).join('')}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
           data: res,
         };
       } finally {

@@ -140,6 +140,23 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
   { to }` and `automation_issue_sync` (tokens: `jira.token`, `linear.apiKey` secrets).
 - **Page map** (`src/story/pageMap.mjs`): forms, fields, buttons and links of a page with ready targets,
   for recording a flow from a user story.
+- **Two users in one test** (0.11.0, `src/runner/actors.mjs`): a node with `actor: "<role>"` runs as
+  that role in a browser context of its own (a headless browser next to the user's Opscode browser),
+  signed in with the role's saved sign-in or sign-in flow; each user's page stays where it was.
+  Recording: `automation_record_start { role }`, then `automation_step { action: "switch_user", actor }`
+  (the recorder pauses while that user signs in; each user's sign-in is kept for the recording).
+  `automation_flow_join` joins saved flows, a user per part. The Playwright export opens a context per
+  user (`AUTH_<ROLE>` storage state).
+- **Downloaded files** (`src/files/read.mjs`, `src/files/pdf.mjs`): a node with `download` waits for the
+  file its action downloads, saves it in `<run>/downloads/`, reads it (PDF text with ToUnicode fonts and
+  object streams, CSV, Excel, Word, JSON, HTML, text; no extra packages) and checks `contains`,
+  `notContains`, `rows`, `columns`, `name`, `type`, `sheet`, `extract`. The recorder marks a click that
+  downloads; `automation_step { download }` shows what the file says; `automation_file_check` reads any file.
+- **Test strength** (`src/quality/strength.mjs`): findings from the flow (no checks, unchecked saves and
+  endings, address-only or generic checks, unchecked downloads) and, with `deep`, from runs: a probe run
+  (each page before and after each step: always-true checks, suggested checks with test data written as
+  the recorded values), a run with the server's writes failing (500) and one with its JSON reads empty,
+  checks kept on. Score out of 100; `automation/quality/<flow>.json`; `action: "fix"` inserts the suggestions.
 - **Devices and browsers** (`src/env/devices.mjs`): `device` emulates a Playwright device on Opscode's
   Chromium over CDP (size, pixel ratio, touch, user agent; put back after the run); `browser`
   launches Playwright's Firefox / WebKit when installed (never downloaded by the agent).
@@ -190,6 +207,9 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_hooks` | Test data setup / reset: commands or requests around runs |
 | `automation_trackers` | Jira and Linear set-up (then `automation_issue_export { to }`) |
 | `automation_page_map` | A page's forms, fields, buttons and links with targets (tests from a story) |
+| `automation_flow_join` | One flow from several, each part done by its user (role) |
+| `automation_file_check` | Read a downloaded file (PDF, CSV, Excel, Word, JSON) or check it |
+| `automation_test_strength` | Score how much each flow checks; sabotage runs; add the missing checks |
 | `automation_flow_match` | Find a saved flow for a request |
 | `automation_graph_get` / `_save` | Module graph (project, features, flows, layout, dependencies) |
 | `automation_feature_create` / `automation_flow_create` | Add a feature / flow by hand |

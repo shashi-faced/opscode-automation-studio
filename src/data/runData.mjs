@@ -125,6 +125,7 @@ export function stepForRun(step, plan) {
     if (out.condition) out.condition = deepReplace(out.condition, plan.subs);
     if (out.target) out.target = deepReplace(out.target, plan.subs);
     if (typeof out.description === 'string') out.description = replaceAll(out.description, plan.subs);
+    if (out.download) out.download = deepReplace(out.download, plan.subs);
   }
   if (own) {
     if (own.source === 'any') out.pickAnyOption = true;

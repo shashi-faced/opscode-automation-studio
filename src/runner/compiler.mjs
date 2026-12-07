@@ -234,7 +234,23 @@ export function compileFlowToSpec(flowInput, options = {}) {
   for (const s of steps) {
     if (s.action === 'fill' && s.data?.mode === 'generate' && s.value != null && !/^\{\{/.test(String(s.value))) fresh.set(String(s.value), s.data.kind || 'text');
   }
-  const stepCodes = steps.map((s, i) => compileStepToCode(s, i, { ...options, fresh, nextDialog: steps[i + 1]?.action === 'dialog' ? steps[i + 1] : null })).join('\n\n    ');
+  // other users of the flow (0.11.0): their steps run on their own page, in a context of their own
+  const others = [...new Set(steps.map((s) => s.actor).filter((a) => a && a !== 'main' && a !== flow.role))];
+  const stepCodes = steps.map((s, i) => {
+    let code = compileStepToCode(s, i, { ...options, fresh, nextDialog: steps[i + 1]?.action === 'dialog' ? steps[i + 1] : null });
+    if (s.download) code = `// downloads a file${s.download.name ? ` (${s.download.name})` : ''}; Automation Studio checks what it says${[].concat(s.download.contains || []).length ? `: ${[].concat(s.download.contains).map((x) => JSON.stringify(x)).join(', ')}` : ''}\n    ${code}`;
+    if (s.actor && others.includes(s.actor)) code = `{ // as ${s.actor}\n      const page = await userPage(${JSON.stringify(s.actor)});\n      ${code.split('\n').join('\n  ')}\n    }`;
+    return code;
+  }).join('\n\n    ');
+  const usersBlock = others.length
+    ? `
+    // Other users of this flow (${others.join(', ')}) act in a browser context of their own. Give each
+    // one's sign-in as a Playwright storage state: AUTH_${others[0].toUpperCase().replace(/\W+/g, '_')}=path/to/state.json
+    // (npx playwright codegen --save-storage=state.json <site>, then sign in as that user).
+    const pages: Record<string, any> = {};
+    const userPage = async (role: string) => pages[role] ||= await (await browser.newContext({ storageState: process.env['AUTH_' + role.toUpperCase().replace(/\\W+/g, '_')] || undefined, viewport: { width: 1280, height: 800 } })).newPage();
+`
+    : '';
   const dataBlock = fresh.size
     ? `
 // Test data: these fields get a new value on every run, so repeated runs do not clash.
@@ -259,8 +275,8 @@ ${dataBlock}
  * Steps: ${steps.length}
  */
 test.describe(${JSON.stringify(flowName)}, () => {
-  test(${JSON.stringify(options.testTitle || 'execute recorded journey')}, async ({ page }) => {
-    const vars: Record<string, string> = {};
+  test(${JSON.stringify(options.testTitle || 'execute recorded journey')}, async ({ page${others.length ? ', browser' : ''} }) => {
+    const vars: Record<string, string> = {};${usersBlock}
     // Set default viewport
     await page.setViewportSize({ width: 1280, height: 800 });
 

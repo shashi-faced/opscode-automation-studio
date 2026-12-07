@@ -60,7 +60,7 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
   const data = new Map();
   for (const d of run.dataUsed || []) if (!data.has(d.nodeId)) data.set(d.nodeId, d);
   const showPics = pictures === 'all' || (pictures === 'failed' && !ok);
-  const meta = [when(run.timestamp), secs(run.durationMs), run.env && `on ${run.env}`, run.role && `as ${run.role}`, run.device, run.browser, run.dataMode === 'recorded' ? 'recorded data' : 'new test data', run.replayRun && `replay of ${run.replayRun}`].filter(Boolean);
+  const meta = [when(run.timestamp), secs(run.durationMs), run.env && `on ${run.env}`, run.role && `as ${run.role}`, run.actors?.length && `with ${run.actors.join(', ')}`, run.device, run.browser, run.dataMode === 'recorded' ? 'recorded data' : 'new test data', run.replayRun && `replay of ${run.replayRun}`].filter(Boolean);
   const parts = [];
   parts.push(`<section class="run ${ok ? 'pass' : 'fail'}" id="${esc(run.runId)}"><details${open ? ' open' : ''}><summary><h2>${esc(run.flowName)}</h2><span class="badge ${ok ? 'pass' : 'fail'}">${ok ? 'Passed' : 'Failed'}</span><span class="meta">${esc(meta.join(' · '))}</span></summary>`);
   parts.push(`<p class="counts">${results.length} step${results.length === 1 ? '' : 's'} · ${run.passedSteps ?? results.filter((r) => r.status !== 'failed').length} passed${run.failedSteps ? ` · <b class="bad">${run.failedSteps} failed</b>` : ''}${healed ? ` · ${healed} healed` : ''}${retried ? ` · ${retried} retried` : ''} · <span class="mono">${esc(run.runId)}</span></p>`);
@@ -93,6 +93,7 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
   for (const r of results) {
     const d = data.get(r.nodeId);
     const sub = [];
+    if (r.actor) sub.push(`<span class="tag">as ${esc(r.actor)}</span>`);
     if (d) sub.push(`typed “${esc(d.value)}” <span class="tag">${esc(d.source)}</span>`);
     if (r.value != null && r.value !== '') sub.push(`read “${esc(String(r.value).slice(0, 80))}”`);
     if (r.outcome !== undefined && r.action === 'decision') sub.push(`went the ${r.outcome ? 'yes' : 'no'} way`);
@@ -106,6 +107,19 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
     parts.push(`<li class="step ${esc(r.status)}"><span class="dot" aria-hidden="true"></span><div class="body"><div class="desc">${esc(r.description || r.label || r.action)}</div><div class="sub">${sub.join(' · ')}</div>${r.status === 'failed' ? `<div class="err">${esc(String(r.error || '').split('\n')[0])}</div>` : ''}</div>${src ? `<details class="thumb"><summary>picture</summary>${pic(src, `After step ${r.stepIndex}`)}</details>` : ''}</li>`);
   }
   parts.push('</ol>');
+
+  // files the run downloaded (0.11.0), with what they were checked for
+  if ((run.downloads || []).length) {
+    parts.push('<h3>Downloaded files</h3><table><tr><th>File</th><th>What it is</th><th>Checks</th></tr>');
+    for (const d of run.downloads) {
+      const abs = path.join(cwd, d.file);
+      const href = fs.existsSync(abs) && !ctx.embed ? path.relative(ctx.outDir, abs).split(path.sep).join('/') : null;
+      const what = [String(d.type || '').toUpperCase(), d.pages && `${d.pages} page${d.pages === 1 ? '' : 's'}`, d.rows != null && `${d.rows} row${d.rows === 1 ? '' : 's'}`, d.size != null && `${d.size >= 1024 ? `${(d.size / 1024).toFixed(1)} KB` : `${d.size} bytes`}`].filter(Boolean).join(', ');
+      const checks = (d.checks || []).map((c) => `<div class="${c.ok ? '' : 'bad'}">${c.ok ? '✓' : '✗'} ${esc(c.detail)}</div>`).join('') || '<span class="meta">only that it came</span>';
+      parts.push(`<tr><td class="mono">${href ? `<a href="${esc(href)}">${esc(d.name)}</a>` : esc(d.name)}${d.actor ? ` <span class="tag">as ${esc(d.actor)}</span>` : ''}</td><td>${esc(what)}</td><td>${checks}</td></tr>`);
+    }
+    parts.push('</table>');
+  }
 
   const changed = (run.visual || []).filter((v) => v.status === 'changed');
   if (changed.length) {

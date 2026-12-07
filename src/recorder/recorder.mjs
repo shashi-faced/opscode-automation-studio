@@ -23,6 +23,7 @@ import { applyDataRules } from '../data/generate.mjs';
 import { mergeSecrets } from '../flow/secrets.mjs';
 import { cutAfter } from '../flow/edit.mjs';
 import { describeExchange } from '../api/apiTests.mjs';
+import { namePattern } from '../files/read.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'opscode-automation.mjs');
 
@@ -652,14 +653,35 @@ function stepKey(step) {
 function handleIncomingStep(step) {
   const rec = activeRecording;
   if (!rec || !rec.isRecording || !step || typeof step !== 'object') return null;
-  if (rec.isPaused) return null;
   if (step.rec && step.rec !== rec.id) return null;
   const action = String(step.action || '').toLowerCase();
+  // switch_user (0.11.0): pause while the other user signs in, then go on as that user
+  if (action === 'actor') {
+    if (step.phase === 'begin') {
+      rec.isPaused = true;
+      rec.lastActionNodeId = null;
+      persist();
+      pushSidebar();
+      return null;
+    }
+    rec.actor = step.actor || null;
+    rec.isPaused = false;
+    const node = rec.builder.add({ action: 'goto', url: step.url, description: `${rec.actor ? `As ${rec.actor}: open` : 'As the first user again: open'} ${step.url}`, timestamp: step.timestamp || Date.now(), source: 'agent', ...(rec.actor ? { actor: rec.actor } : {}), result: { url: step.url, title: step.title || '', observed: true } });
+    rec.lastActionAt = Date.now();
+    rec.lastActionNodeId = node.id;
+    rec.lastNavUrl = step.url;
+    rec.currentUrl = step.url;
+    persist();
+    pushSidebar();
+    return node;
+  }
   // With browser events available, page navigations are recorded from those events instead.
   if ((action === 'goto' || action === 'navigate') && rec.navFromEvents && step.source !== 'agent') return null;
   const key = stepKey(step);
   if (rec.seen.has(key)) return null;
   rec.seen.add(key);
+  // done while paused (or while another user signed in): never recorded, also not at stop
+  if (rec.isPaused) return null;
   // one dialog is recorded once (by the agent's step or by the recorder, whichever comes first)
   if (action === 'dialog') {
     const prev = rec.builder.flow.steps[rec.builder.flow.steps.length - 1];
@@ -667,6 +689,7 @@ function handleIncomingStep(step) {
   }
 
   const node = rec.builder.add(cleanStep({ ...step, action }));
+  if (rec.actor && !node.actor) node.actor = rec.actor;
   if (PAGE_ACTIONS.has(action)) {
     rec.lastActionAt = Date.now();
     rec.lastActionNodeId = node.id;
@@ -693,7 +716,7 @@ function onNavigated(url) {
     return;
   }
   if (rec.isPaused) return;
-  const node = rec.builder.add({ action: 'goto', url, description: `Navigate to ${url}`, timestamp: Date.now(), source: 'user', result: { url, title: '', observed: true } });
+  const node = rec.builder.add({ action: 'goto', url, description: `Navigate to ${url}`, timestamp: Date.now(), source: 'user', result: { url, title: '', observed: true }, ...(rec.actor ? { actor: rec.actor } : {}) });
   rec.lastActionAt = Date.now();
   rec.lastActionNodeId = node.id;
   persist();
@@ -791,6 +814,17 @@ function attachPageEvents(page) {
       persist();
     } catch {}
   };
+  // a file the last action downloaded (0.11.0): the step becomes a download step, checked on replay
+  page.on('download', (d) => {
+    const rec = activeRecording;
+    if (!rec || !rec.isRecording || rec.isPaused || !rec.lastActionNodeId) return;
+    if (Date.now() - (rec.lastActionAt || 0) > 15000) return;
+    const node = getNode(rec.builder.flow, rec.lastActionNodeId);
+    if (!node) return;
+    const name = d.suggestedFilename();
+    node.download = { ...(node.download || {}), name: node.download?.name || namePattern(name), recordedName: name };
+    persist();
+  });
   page.on('requestfinished', (req) => onRequestDone(req, false));
   page.on('requestfailed', (req) => onRequestDone(req, true));
 }
@@ -852,6 +886,8 @@ export async function startRecording(session, options = {}) {
     featureName: featureName || null,
     featureId: featureId || null,
     branchOf: branchOf || null,
+    role: options.role || null,
+    actor: null,
     port: session.port || null,
     mode: session.mode || null,
     currentUrl: null,
@@ -1093,6 +1129,7 @@ async function finalizeInProcess(options = {}) {
   for (const s of inPage) handleIncomingStep(s);
 
   if (options.rejoin) rec.builder.rejoin(options.rejoin);
+  try { fs.rmSync(path.join(runDir(), 'actors', rec.id), { recursive: true, force: true }); } catch {}
   const meta = snapshot(rec);
   activeRecording = null;
   const result = saveRecordedFlow(meta, rec.builder.flow, { ...options, cwd: options.cwd || rec.cwd });
@@ -1210,6 +1247,7 @@ export function saveRecordedFlow(meta, flowGraph, options = {}) {
     createdAt: new Date().toISOString(),
     startUrl: meta.startUrl,
     endUrl,
+    ...(meta.role ? { role: meta.role } : {}),
     version: flow.version,
     entry: flow.entry,
     stepCount: flow.steps.length,
@@ -1275,6 +1313,7 @@ export async function startRecordingDaemon(options = {}) {
     cwd: options.cwd || process.cwd(),
     branchOf: options.branchOf || null,
     branchBaseCount: options.branchBaseCount || 0,
+    role: options.role || null,
     port: options.port || null,
     startTime: Date.now(),
     steps: [],
@@ -1348,6 +1387,7 @@ export async function runRecorderDaemon() {
     featureName: rec.featureName,
     featureId: rec.featureId,
     branchOf: rec.branchOf,
+    role: rec.role || null,
   });
   if (!res.ok) return fail(res.error);
   activeRecording.branchBaseCount = rec.branchBaseCount || 0;
