@@ -17,8 +17,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runDir as recorderDir } from './recorder.mjs';
 import { readFileContent, checkFile, contentPreview, namePattern, notableLines } from '../files/read.mjs';
+import { fillTotp, totpNames } from '../data/totp.mjs';
+import { readSecrets } from '../flow/secrets.mjs';
+import { roleSecrets } from '../env/environments.mjs';
 
-export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'email', 'scrape', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision', 'switch_user'];
+export const STEP_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'email', 'scrape', 'assert_visible', 'assert_text', 'assert_url', 'wait', 'decision', 'switch_user', 'assert_users'];
+
+/** count / min / max / users of an assert_users step. */
+export function usersCount(p) {
+  const out = {};
+  for (const k of ['count', 'min', 'max']) if (p[k] !== undefined && p[k] !== null && p[k] !== '' && Number.isFinite(Number(p[k]))) out[k] = Number(p[k]);
+  if (!('count' in out) && !('min' in out) && !('max' in out)) out.count = 1;
+  if (Array.isArray(p.users) && p.users.length) out.users = p.users.map(String);
+  return out;
+}
 
 /** The checks of a download step, from automation_step's "download" (true or { contains, rows, ... }). */
 export function downloadSpec(d) {
@@ -196,6 +208,12 @@ export async function performStep(params = {}, context = {}) {
   const vars = readVars(cwd);
   // {{var:name}} in a value: typed resolved, recorded as written (so replays use the variable)
   const typed = (v) => resolveValue(String(v ?? ''), { vars });
+  // {{totp:name}}: the authenticator code now (the step keeps the placeholder); role.x is the
+  // current user's own key (<role>.x in the secrets)
+  const who = recording ? (rec.actor && rec.actor !== 'main' ? rec.actor : rec.role) : null;
+  const typedAsync = async (v) => (totpNames(String(v ?? '')).length ? fillTotp(typed(v), roleSecrets(readSecrets(cwd), who)) : typed(v));
+  // replayed at the same moment as the step before it (two users at once, 0.12.0)
+  if (params.together && !['switch_user', 'assert_users'].includes(action)) base.together = true;
   try {
     const scope = params.frame ? await scopeFor(page, params.frame, { timeout }) : page;
     if (params.frame) base.frame = typeof params.frame === 'string' ? (/^[#.[]|^iframe/i.test(params.frame) ? { selector: params.frame } : { name: params.frame, url: undefined, hint: params.frame }) : params.frame;
@@ -333,7 +351,7 @@ export async function performStep(params = {}, context = {}) {
         if (dl && action === 'click') dl.href = await loc.evaluate((el) => { const a = el.closest('a[href]'); return a && !/^(blob:|javascript:|data:)/.test(a.href) ? a.href : null; }).catch(() => null);
         recorded = await announce(page, node, true);
         if (action === 'click') await robustClick(page, loc, { timeout });
-        else if (action === 'fill') await robustFill(loc, typed(params.value), { timeout });
+        else if (action === 'fill') await robustFill(loc, await typedAsync(params.value), { timeout });
         else if (action === 'select') await loc.selectOption(typed(params.value), { timeout });
         else if (action === 'hover') await loc.hover({ timeout });
         else if (action === 'upload') {
@@ -363,6 +381,14 @@ export async function performStep(params = {}, context = {}) {
           await new Promise((r) => setTimeout(r, 150));
         }
         node = { ...base, value: String(params.value) };
+        recorded = await announce(page, node, false);
+        break;
+      }
+      case 'assert_users': {
+        // how many users see a text: checked on replay, where each user has a browser of their own
+        if (!params.value) throw new Error('assert_users needs "value" (the text) and "count" (or min / max).');
+        node = { ...base, value: String(params.value), ...usersCount(params) };
+        if (!node.label) node.label = defaultLabel(node);
         recorded = await announce(page, node, false);
         break;
       }
@@ -403,6 +429,9 @@ export async function performStep(params = {}, context = {}) {
   if (action === 'scrape') parts.push(`Scraped ${extracted}.`);
   if (action === 'email') parts.push(`${node?.name} = "${extracted}" (use it as {{var:${node?.name}}})`);
   if (dialogNode) parts.push(`Dialog: ${dialogNode.description}`);
+  if (action === 'assert_users') parts.push('This is checked when the flow is replayed: then each user has a browser of their own (here they share this one).');
+  if (base.together) parts.push('On replay this step starts at the same moment as the step before it (each user in their own browser). Here it ran after it.');
+  if (action === 'fill' && totpNames(String(params.value ?? '')).length) parts.push('Typed the authenticator code of this moment; on replay the code is made again from the same key.');
   if (switched) parts.push(switched.how === 'already' ? `Already acting as ${switched.actor === 'main' ? 'the first user' : switched.actor}.` : `Now acting as ${switched.actor === 'main' ? 'the first user' : switched.actor} (${switched.how === 'kept' ? 'their sign-in from earlier in this recording' : switched.how === 'saved' ? 'the saved sign-in' : switched.how === 'signed-in' ? 'signed in with the role\'s sign-in flow' : switched.how}).${recording ? ' The steps you record now run as this user; on replay each user has a browser of their own, signed in at the same time.' : ''}`);
   if (fileInfo) {
     parts.push(`Downloaded ${fileInfo.content.name} → ${fileInfo.rel}`);

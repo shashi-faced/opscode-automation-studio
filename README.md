@@ -157,6 +157,32 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
   (each page before and after each step: always-true checks, suggested checks with test data written as
   the recorded values), a run with the server's writes failing (500) and one with its JSON reads empty,
   checks kept on. Score out of 100; `automation/quality/<flow>.json`; `action: "fix"` inserts the suggestions.
+- **Two users at the same moment** (0.12.0, `src/runner/together.mjs`, `src/raceTools.mjs`): a node
+  with `together: true` starts at the same moment as the node before it. The executor opens every
+  user's page, finds each user's first element, then fires all users' actions at once (`Promise.all`;
+  the run says how many ms apart), lets each page show the server's answer, and records server errors
+  per user. `assert_users { value, count | min | max, users? }` checks how many users see a text (the same
+  answer twice in a row). `automation_flow_race` builds such a flow from a saved one (each user goes up
+  to the save step, or only the first user with `setup: "first"`), runs it once and says what each user
+  got: all through (a double booking), a server error, or one winner; `expect` adds the users check. The
+  Playwright export runs the users' parts in `Promise.all`.
+- **Authenticator codes** (0.12.0, `src/data/totp.mjs`): `{{totp:<secret>}}` in a value types the TOTP
+  code of that moment (RFC 6238; a base32 key or an `otpauth://` link; SHA1/256/512, digits, period; a
+  code with under 4 s left waits for the next one). `role.totp` is the user's own key (`<role>.totp`,
+  set with `automation_roles { action: "set", role, totp }`; `code` shows the code now). A code typed by
+  hand while recording that matches a saved key becomes `{{totp:...}}`; a role's sign-in flow types
+  `{{totp:role.totp}}`. Codes are masked in run data; the export makes them with `TOTP_<NAME>`.
+- **Heavy runs on a server** (0.12.0, `src/remote/remote.mjs`, `src/serverTools.mjs`):
+  `automation/server.json` names a host reached with `ssh -o BatchMode=yes` (the user's key, never a
+  password). A call goes there when `use` is `heavy` (batch, load, deep strength, faults, negative,
+  access, affected runs, race runs), `all` (every replay), or the call says `where: "server"`. The
+  project's `automation/` folder (without run folders: only their summaries, and without
+  `server.json`) is sent as a tar stream to `~/.opscode/automation-runs/projects/<name>-<hash>`, this
+  agent version (content hash) is copied once to `.../agent/<version>`, the tool runs there headless
+  with `OPSCODE_AUTOMATION_ON_SERVER=1` (never to another server), progress lines come back live, and the
+  files the run wrote (not secrets) come back with the server's paths changed to this computer's.
+  Ports of `localhost` sites in the flows and environments are forwarded with `ssh -R`, so the server
+  reaches this computer's app at the same URL. `OPSCODE_AUTOMATION_SSH` replaces the ssh command (tests).
 - **Devices and browsers** (`src/env/devices.mjs`): `device` emulates a Playwright device on Opscode's
   Chromium over CDP (size, pixel ratio, touch, user agent; put back after the run); `browser`
   launches Playwright's Firefox / WebKit when installed (never downloaded by the agent).
@@ -210,6 +236,8 @@ be replayed with self-healing selectors. The Opscode Graph tab shows it all, liv
 | `automation_flow_join` | One flow from several, each part done by its user (role) |
 | `automation_file_check` | Read a downloaded file (PDF, CSV, Excel, Word, JSON) or check it |
 | `automation_test_strength` | Score how much each flow checks; sabotage runs; add the missing checks |
+| `automation_flow_race` | Two (or more) users do one step at the same moment; what each got; the users check |
+| `automation_server` | A server for heavy runs (SSH): set, check, show, off |
 | `automation_flow_match` | Find a saved flow for a request |
 | `automation_graph_get` / `_save` | Module graph (project, features, flows, layout, dependencies) |
 | `automation_feature_create` / `automation_flow_create` | Add a feature / flow by hand |

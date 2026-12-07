@@ -201,6 +201,7 @@ export function suggestRule(step, { signInPage = false } = {}) {
   const value = step.value;
   if (step.action === 'select') return { mode: 'fixed', why: 'option kept as recorded (set mode "any" for a random option)', source: 'auto' };
   if (/^\{\{secret:[^}]+\}\}$/.test(String(value || '')) || step.sensitive) return { mode: 'secret', why: 'password or secret', source: 'auto' };
+  if (/^\{\{totp:[^}]+\}\}$/.test(String(value || ''))) return { mode: 'fixed', why: 'authenticator code, made from its key on every run', source: 'auto' };
   const varRef = /^\{\{var:([^}]+)\}\}$/.exec(String(value || ''));
   if (varRef) return { mode: 'var', name: varRef[1], why: 'value from another step or flow', source: 'auto' };
   if (/^\{\{input:[^}]+\}\}$/.test(String(value || ''))) return { mode: 'fixed', why: 'given as a run input', source: 'auto' };

@@ -3,9 +3,9 @@
 import { ensureFlowGraph, getNode, makeEdge, nodeIdFor, defaultLabel } from './graph.mjs';
 import { suggestRule } from '../data/generate.mjs';
 
-export const EDITABLE_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'assert_text', 'assert_url', 'assert_visible', 'wait', 'scroll', 'screenshot', 'decision', 'dialog', 'email', 'scrape'];
+export const EDITABLE_ACTIONS = ['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'extract', 'assert_text', 'assert_url', 'assert_visible', 'wait', 'scroll', 'screenshot', 'decision', 'dialog', 'email', 'scrape', 'assert_users'];
 const TARGET_ACTIONS = new Set(['click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'drag', 'assert_visible', 'extract']);
-const CHANGE_KEYS = new Set(['label', 'description', 'value', 'url', 'key', 'target', 'timeout', 'condition', 'action', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']);
+const CHANGE_KEYS = new Set(['label', 'description', 'value', 'url', 'key', 'target', 'timeout', 'condition', 'action', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download', 'together', 'count', 'min', 'max', 'users']);
 
 /**
  * A selectorSet for a target typed by hand: "label=Email", "text=Save", "placeholder=Search",
@@ -70,7 +70,7 @@ export function buildNode(flow, spec, id) {
   const action = String(spec.action || '').toLowerCase();
   if (!EDITABLE_ACTIONS.includes(action)) throw new Error(`Unknown action "${spec.action}". Use one of: ${EDITABLE_ACTIONS.join(', ')}.`);
   const node = { id: id || newNodeId(flow), action, source: 'edit' };
-  for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'exportAs', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']) if (spec[k] !== undefined && spec[k] !== null && spec[k] !== '') node[k] = spec[k];
+  for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'exportAs', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download', 'together', 'count', 'min', 'max', 'users']) if (spec[k] !== undefined && spec[k] !== null && spec[k] !== '') node[k] = spec[k];
   if (spec.target != null) node.selectorSet = targetToSelectorSet(spec.target);
   else if (spec.selectorSet) node.selectorSet = spec.selectorSet;
   if (TARGET_ACTIONS.has(action) && !node.selectorSet && !(action === 'extract')) throw new Error(`A "${action}" step needs a target.`);
@@ -78,6 +78,9 @@ export function buildNode(flow, spec, id) {
   if (action === 'goto' && !node.url) throw new Error('A goto step needs a url.');
   if (action === 'decision' && !node.condition) throw new Error('A decision needs a condition { type: url | text | visible, value }.');
   if (action === 'scrape' && !node.scraper) throw new Error('A scrape step needs "scraper" (a saved scraper).');
+  if (action === 'assert_users' && !node.value) throw new Error('An assert_users step needs "value" (the text) and count (or min / max).');
+  if (action === 'assert_users' && node.count == null && node.min == null && node.max == null) node.count = 1;
+  if (node.together === false) delete node.together;
   if (action === 'email') {
     node.extract = node.extract || 'code';
     if (!node.name) node.name = node.extract === 'link' ? 'email.link' : 'email.code';
@@ -131,8 +134,9 @@ export function editFlow(input, op) {
       node.selectorSet = targetToSelectorSet(changes.target);
       delete node.selector;
     }
-    for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download']) {
+    for (const k of ['label', 'description', 'value', 'url', 'key', 'timeout', 'condition', 'fieldName', 'files', 'name', 'pattern', 'accept', 'text', 'to', 'subject', 'contains', 'extract', 'linkText', 'open', 'visual', 'visualMask', 'scraper', 'minItems', 'actor', 'download', 'together', 'count', 'min', 'max', 'users']) {
       if (changes[k] === undefined) continue;
+      if (k === 'together' && changes[k] === false) { delete node.together; continue; }
       if (changes[k] === null || changes[k] === '') delete node[k];
       else node[k] = changes[k];
     }

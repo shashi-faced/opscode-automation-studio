@@ -10,6 +10,7 @@ import { listHeals, decideHeals } from './runner/heal.mjs';
 import { readEnvConfig, saveEnvConfig, normalizeBaseUrl, resolveEnv, flowOrigin } from './env/environments.mjs';
 import { prepareRole, forgetRoleState, accessCheck } from './env/roles.mjs';
 import { readSecrets, mergeSecrets } from './flow/secrets.mjs';
+import { parseTotpSecret, totpCode } from './data/totp.mjs';
 import { recordFinding, resolveFinding } from './issues/tracker.mjs';
 import { loadProject, saveProject } from './graph/project.mjs';
 
@@ -60,13 +61,14 @@ export const STUDIO_TOOL_DEFS = [
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'set', 'remove', 'assign', 'signin', 'forget'], description: 'list (default); set (add/change a role); remove; assign (flow\'s default role, empty role clears); signin (sign in now to check it works); forget (drop the saved sign-in)' },
+        action: { type: 'string', enum: ['list', 'set', 'remove', 'assign', 'signin', 'forget', 'code'], description: 'list (default); set (add/change a role); remove; assign (flow\'s default role, empty role clears); signin (sign in now to check it works); forget (drop the saved sign-in); code (the role\'s authenticator code now, to compare with the user\'s authenticator app)' },
         role: { type: 'string', description: 'Role name' },
         signIn: { type: 'string', description: 'With set: the sign-in flow (id or name)' },
         vars: { type: 'object', description: 'With set: variables the sign-in flow uses, e.g. { "role.email": "admin@acme.io" }' },
         allow: { type: 'array', items: { type: 'string' }, description: 'With set: paths the role may open ("/admin", "/reports/*")' },
         deny: { type: 'array', items: { type: 'string' }, description: 'With set: paths the role must not open' },
         maxAgeHours: { type: 'number', description: 'With set: reuse a sign-in this long (default 8)' },
+        totp: { type: 'string', description: 'With set: the role\'s authenticator key for two-step sign-in (the base32 key the site shows under the QR code, or the otpauth:// link), saved as the secret "<role>.totp"; its sign-in flow then types {{totp:role.totp}}. Only from the app\'s Envs & roles panel or when the user gives it for this; never guess one.' },
         flow: { type: 'string', description: 'With assign: the flow' },
         env: { type: 'string', description: 'With signin/forget: the environment' },
       },
@@ -224,6 +226,18 @@ function parameterizeSignIn(cwd, flowFile, role, roleVars) {
       }
     }
   }
+  // two-step sign-in: the code field types the role's authenticator code ({{totp:role.totp}})
+  const roleKey = readSecrets(cwd)[`${role}.totp`];
+  const codeField = fills.find((s) => s !== pw && s !== user && (/^\{\{totp:/.test(String(s.value || '')) || (roleKey && /otp|code|2fa|two.?(factor|step)|authenticat|verif|one.?time|token|mfa/i.test(`${s.fieldName || ''} ${s.label || ''} ${s.selectorSet?.domContext?.name || ''} ${s.selectorSet?.domContext?.placeholder || ''}`) && (/^\d{6,8}$/.test(String(s.value || '')) || /^\{\{secret:[^}]+\}\}$/.test(String(s.value || ''))))));
+  if (codeField && codeField.value !== '{{totp:role.totp}}') {
+    const own = /^\{\{totp:([^}]+)\}\}$/.exec(String(codeField.value || ''))?.[1];
+    if (own && own !== 'role.totp' && secrets[own] && !secrets[`${role}.totp`] && roleVars?.['role.email'] && String(roleVars['role.email']).toLowerCase() === String(user?.recordedValue || user?.value || '').toLowerCase()) mergeSecrets(cwd, { [`${role}.totp`]: secrets[own] });
+    codeField.recordedValue = codeField.value;
+    codeField.value = '{{totp:role.totp}}';
+    delete codeField.sensitive;
+    codeField.data = { mode: 'fixed', why: 'authenticator code, made from the role\'s key on every run', source: 'user' };
+    changed.push(`${codeField.id} "${codeField.fieldName || codeField.label}" types the role's authenticator code ({{totp:role.totp}})`);
+  }
   if (pw && !/\{\{secret:role\.password\}\}/.test(String(pw.value || ''))) {
     pw.recordedValue = pw.value;
     pw.value = '{{secret:role.password}}';
@@ -269,10 +283,17 @@ async function roles(params, cwd, ctx) {
     if (params.deny) r.deny = params.deny;
     if (params.maxAgeHours) r.maxAgeHours = Number(params.maxAgeHours);
     let notes = [];
+    let codeNow = null;
+    if (params.totp) {
+      try { codeNow = totpCode(params.totp); } catch (e) { return { ok: false, text: `That authenticator key does not work: ${e.message}. Give the base32 key the site shows under the QR code ("Can't scan it?"), or the otpauth:// link.` }; }
+      mergeSecrets(cwd, { [`${role}.totp`]: String(params.totp).trim() });
+      r.twoStep = true; // only a flag for the app (the key itself is a secret)
+      notes.push(`authenticator key saved as the secret "${role}.totp" (code now ${codeNow.code}: the user's authenticator app should show the same)`);
+    }
     if (r.signIn) {
       const fp = ctx.resolveFlowPath(cwd, r.signIn);
       if (!fp) return { ok: false, text: `Sign-in flow not found: ${r.signIn}` };
-      notes = parameterizeSignIn(cwd, fp, role, r.vars);
+      notes = [...notes, ...parameterizeSignIn(cwd, fp, role, r.vars)];
     }
     cfg.roles[role] = r;
     saveEnvConfig(cwd, cfg);
@@ -280,7 +301,7 @@ async function roles(params, cwd, ctx) {
     return {
       ok: true,
       text: `Saved role "${role}".${notes.length ? `\nSign-in flow: ${notes.join('; ')}.` : ''}${!hasPw && r.signIn ? `\nAdd its password to automation/.secrets.json as "${role}.password" (or .secrets.<env>.json per environment) before running as ${role}.` : ''}\n${roleList(cfg)}`,
-      data: { role: r, needsPassword: !hasPw && !!r.signIn },
+      data: { role: r, needsPassword: !hasPw && !!r.signIn, totp: codeNow ? { code: codeNow.code, secondsLeft: codeNow.secondsLeft } : undefined },
     };
   }
   if (action === 'remove') {
@@ -288,6 +309,16 @@ async function roles(params, cwd, ctx) {
     delete cfg.roles[role];
     saveEnvConfig(cwd, cfg);
     return { ok: true, text: `Removed role "${role}".\n${roleList(cfg)}` };
+  }
+  if (action === 'code') {
+    const key = readSecrets(cwd)[`${role}.totp`];
+    if (!key) return { ok: false, text: `No authenticator key for ${role}: add it in Envs & roles (or automation_roles { action: "set", role, totp }).` };
+    try {
+      const c = totpCode(key);
+      return { ok: true, text: `${role}'s authenticator code now: ${c.code} (for ${c.secondsLeft} s more${c.issuer ? `; ${c.issuer}${c.account ? ` ${c.account}` : ''}` : ''}). The user's authenticator app should show the same code.`, data: { code: c.code, secondsLeft: c.secondsLeft, issuer: c.issuer, account: c.account } };
+    } catch (e) {
+      return { ok: false, text: `The saved authenticator key of ${role} does not work: ${e.message}` };
+    }
   }
   if (action === 'forget') {
     const env = resolveEnv(cwd, params.env || null);
