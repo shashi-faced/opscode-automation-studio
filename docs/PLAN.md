@@ -434,3 +434,35 @@ Not done: the Playwright export does not check downloaded files (a comment says 
 Studio checks); `switch_user` signs users in with the role's own sign-in flow in the user's browser
 (it clears that browser's cookies, like runs as a role); sabotage runs break only fetch / XHR calls
 (form posts that load a new page are not broken).
+
+## Status of part 11 (2026-12-07)
+
+Version 0.12.0 (60 tools): two users at the same moment (`together` nodes run by all users at once,
+`assert_users`, `automation_flow_race` with a report of what each user got, the export in
+`Promise.all`), authenticator-app codes (`{{totp:...}}`, a role's key, codes typed by hand recognised,
+the role's sign-in flow parameterized, the export's `totp()` with `TOTP_<NAME>`), and heavy runs on a
+server over SSH (`automation_server`; the project and this agent version copied, the tool run there
+headless, results back, localhost sites forwarded with `-R`). The browser now runs headless by itself
+when there is no screen (Linux without DISPLAY / WAYLAND_DISPLAY). A role with a key is marked
+`twoStep: true` in its config (the key stays in the secrets).
+
+In the app's Graph tab: **Two at once** (pick a flow, the step and the users; what each user got, the
+verdict, **Add the check**), **Server** (host, port, key file, what runs there; the last check), the
+role's authenticator key and a **Code** button in **Envs & roles**, and in a step's **Edit** "At the
+same moment as the step before" and the `assert_users` fields. Step nodes show "same moment", the
+users check and "authenticator code". `automation_flow_get`'s summary does not carry `together` /
+`count` (the app reads the flow file).
+
+Tests: `test/part12.test.mjs` (RFC 6238 vectors, keys and links, waiting for a fresh code, codes
+typed by hand, groups and the users check, edits, the export, the race report, which calls go to the
+server, what is sent, ports, ssh errors, and a whole call through a stand-in for ssh) and
+`test/e2e_12.test.mjs` (real Chrome: a two-step sign-in recorded with a code typed by hand, signed in
+again with a new code as the role; two buyers booking the last seat at the same moment: a double
+booking found, the check fails while the bug is there and passes once fixed; the race replayed on a
+"server" through the ssh stand-in, its booking made through the tunnel and its report brought back).
+
+Not done: no real SSH server was used in the tests (the stand-in runs the server side on this
+machine); a remote run brings back only the files it wrote, and two remote runs of one project at
+the same time are not kept apart; email steps on the server read the server's inbox, not this
+computer's; steps at the same moment do not take downloads, uploads or dialogs; SMS codes are not
+supported (only authenticator apps and email).

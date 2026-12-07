@@ -1,6 +1,7 @@
 // A tiny multi-page "module" used to test recording and replay end to end:
 // login -> dashboard -> new order form (text, select, checkbox) -> orders list.
 import http from 'node:http';
+import crypto from 'node:crypto';
 import net from 'node:net';
 import { makePdf, makeXlsx } from './files.mjs';
 
@@ -10,7 +11,7 @@ const page = (title, body) => `<!doctype html><html lang="en"><head><meta charse
 export function startFixtureSite(port = 0) {
   const orders = [];
   const customers = [];
-  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false, payIgnoresErrors: false, cartNoErrorText: false, cartDelayMs: 0, invoiceWrongTotal: false };
+  const bugs = { customerServerError: false, notesApiError: false, acceptsBadPhone: false, unescapedNames: false, adminOpen: false, notesApiShape: false, slowDashboard: 0, imageNoAlt: false, missingPrices: false, lateButtonMs: 0, reportsDown: false, payIgnoresErrors: false, cartNoErrorText: false, cartDelayMs: 0, invoiceWrongTotal: false, bookRace: false };
   // ui.banner: a big banner on the dashboard (screenshot tests); mail.port: SMTP server sign-up mail goes to
   const mail = { port: 0, sent: [] };
   // a product catalogue to scrape: 12 products, 4 per page, each with a detail page
@@ -22,13 +23,26 @@ export function startFixtureSite(port = 0) {
   const resets = [];
   // signed-in sessions (cookie sid): admin@... is an admin, others are staff
   const sessions = new Map();
-  const passwords = { 'admin@acme.io': 'secret', 'staff@acme.io': 'staffpw' };
+  const passwords = { 'admin@acme.io': 'secret', 'staff@acme.io': 'staffpw', 'secure@acme.io': 'securepw' };
   const visits = [];
   const userOf = (req) => sessions.get(/(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie || '')?.[1]) || null;
   const notes = [];
   const uploads = [];
   // quotes (0.11.0): staff ask for one, an admin approves it, staff download the invoice
   const quotes = [];
+  // 0.12.0: two-step sign-in with an authenticator app (these accounts), and the last seat
+  const twoFactor = { 'secure@acme.io': 'JBSWY3DPEHPK3PXP' };
+  const pendingCodes = new Map();
+  const codesSeen = [];
+  const seats = { left: 1, bookings: [] };
+  const totpAt = (b32, t) => {
+    const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    let bits = 0; let v = 0; const out = [];
+    for (const ch of b32) { v = (v << 5) | A.indexOf(ch); bits += 5; if (bits >= 8) { out.push((v >>> (bits - 8)) & 255); bits -= 8; } }
+    const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(Math.floor(t / 30000)));
+    const h = crypto.createHmac('sha1', Buffer.from(out)).update(msg).digest(); const o = h[19] & 15;
+    return String((((h[o] & 127) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]) % 1e6).padStart(6, '0');
+  };
   const readBody = (req) => new Promise((r) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => r(Buffer.concat(c))); });
   const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const customerForm = (msg = '', v = {}) => ui.redesign ? page('New customer', `${msg ? `<p role="alert" class="error">${esc(msg)}</p>` : ''}<form action="/customers/create" method="get" class="cf-v2">
@@ -81,9 +95,52 @@ export function startFixtureSite(port = 0) {
     if (url.pathname === '/session') {
       const email = String(url.searchParams.get('email') || '').toLowerCase();
       if (url.searchParams.get('password') !== (passwords[email] || 'secret')) return send(page('Sign in failed', '<p id="error">Wrong password</p><a href="/login">Try again</a>'));
+      if (twoFactor[email]) {
+        const pid = Math.random().toString(36).slice(2);
+        pendingCodes.set(pid, email);
+        res.writeHead(302, { location: '/login/code', 'set-cookie': `pending=${pid}; Path=/; HttpOnly` }); return res.end();
+      }
       const sid = Math.random().toString(36).slice(2);
       sessions.set(sid, { email, role: email.startsWith('admin') ? 'admin' : 'staff' });
       res.writeHead(302, { location: '/dashboard', 'set-cookie': `sid=${sid}; Path=/; HttpOnly` }); return res.end();
+    }
+    if (url.pathname === '/login/code') {
+      return send(page('Two-step sign-in', `<form action="/session/code" method="get"><label for="otp">Authentication code</label><input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code"><button type="submit">Verify</button></form>`));
+    }
+    if (url.pathname === '/session/code') {
+      const email = pendingCodes.get(/(?:^|;\s*)pending=([^;]+)/.exec(req.headers.cookie || '')?.[1]);
+      const code = String(url.searchParams.get('otp') || '').trim();
+      codesSeen.push(code);
+      const now = Date.now();
+      if (!email || ![now - 30000, now, now + 30000].some((t) => totpAt(twoFactor[email], t) === code)) return send(page('Sign in failed', '<p id="error">Wrong code</p><a href="/login">Try again</a>'));
+      const sid = Math.random().toString(36).slice(2);
+      sessions.set(sid, { email, role: 'staff' });
+      res.writeHead(302, { location: '/dashboard', 'set-cookie': `sid=${sid}; Path=/; HttpOnly` }); return res.end();
+    }
+    // --- the last seat: two users book it at the same moment (bugs.bookRace: both get it)
+    if (url.pathname === '/seats') {
+      if (!userOf(req)) { res.writeHead(302, { location: '/login' }); return res.end(); }
+      return send(page('Workshop seats', `<p id="left">Seats left: ${seats.left}</p><button id="book" type="button">Book a seat</button><p id="msg" role="status"></p>
+        <script>document.getElementById('book').onclick = async () => { const r = await fetch('/api/book', { method: 'POST' }); const j = await r.json(); document.getElementById('msg').textContent = j.message; };</script>`));
+    }
+    if (url.pathname === '/api/book' && req.method === 'POST') {
+      const u = userOf(req);
+      if (!u) { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"message":"Sign in first"}'); }
+      const answer = (code, message) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify({ message })); };
+      if (bugs.bookRace) {
+        // read, think, write: two at once both see a free seat
+        const left = seats.left;
+        await new Promise((r) => setTimeout(r, 250));
+        if (left <= 0) return answer(409, 'Sold out');
+        seats.left = left - 1;
+        seats.bookings.push(u.email);
+        return answer(200, `Booked: seat for ${u.email}`);
+      }
+      if (seats.left <= 0) return answer(409, 'Sold out');
+      seats.left -= 1;
+      seats.bookings.push(u.email);
+      await new Promise((r) => setTimeout(r, 250));
+      return answer(200, `Booked: seat for ${u.email}`);
     }
     if (url.pathname === '/account') {
       const u = userOf(req);
@@ -326,7 +383,7 @@ export function startFixtureSite(port = 0) {
     send(page('Not found', ''), 404);
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => {
-    resolve({ server, quotes, resets, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
+    resolve({ server, quotes, seats, twoFactor, codesSeen, totpAt, resets, orders, customers, notes, uploads, bugs, ui, sessions, visits, mail, signups, products, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) });
   }));
 }
 

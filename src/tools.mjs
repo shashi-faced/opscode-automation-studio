@@ -22,6 +22,8 @@ import { QA_TOOL_DEFS, QA_TOOL_NAMES, runQaTool } from './qaTools.mjs';
 import { OPS_TOOL_DEFS, OPS_TOOL_NAMES, runOpsTool, runAlert } from './opsTools.mjs';
 import { EXTRA_TOOL_DEFS, EXTRA_TOOL_NAMES, runExtraTool } from './extraTools.mjs';
 import { QUALITY_TOOL_DEFS, QUALITY_TOOL_NAMES, runQualityTool } from './qualityTools.mjs';
+import { RACE_TOOL_DEFS, RACE_TOOL_NAMES, runRaceTool } from './raceTools.mjs';
+import { SERVER_TOOL_DEFS, SERVER_TOOL_NAMES, runServerTool, serverFor, runOnServer } from './serverTools.mjs';
 import { readAlerts, sendAlert, sentText } from './alerts/alerts.mjs';
 import { writeBatchReport } from './report/report.mjs';
 import { batchFile } from './graph/project.mjs';
@@ -76,7 +78,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'automation_step',
-    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. scrape (scraper, minItems?): read data with a saved scraper on this page (the data is kept with its history). email (extract: "code" | "link" | a regex, name, subject?, to?): wait for an email in the test inbox (automation_inbox) to the address typed earlier in the flow and read a one-time code or a sign-up link from it (a link is opened unless open: false). Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}. switch_user (actor, url?): go on as another user (a role, or "main" for the user the recording started as); the steps after it run as that user, and on replay each user has a browser of their own, signed in at the same time (e.g. a buyer asks for a quote, an admin approves it, the buyer sees it approved). download (on click, press or goto: true, or checks { contains: [texts], notContains, rows: { min, max }, columns: [names], name: "invoice-*.pdf", type: "pdf"|"csv"|"xlsx"|..., extract: { name, pattern } }): the action downloads a file (PDF, CSV, Excel, Word, JSON, text); it is saved, read, and checked on every replay. The result shows what the file says, to choose the checks.',
+    description: 'Do one action in the browser yourself. While a recording is running, the action is recorded as a node of the flow with your description. Use it to automate a feature step by step. Actions: goto (url), click / check / uncheck / assert_visible (target), fill (target, value), select (target, value), press (target, key), assert_text (value), assert_url (value), wait (ms), decision (condition): a branch point; the following steps go on its yes or no branch depending on the condition now. Also: hover (target), upload (target = the file input, files), drag (target, to), extract (name, target and/or pattern): read a value shown on the page into a variable usable as {{var:name}} in later steps and flows. scrape (scraper, minItems?): read data with a saved scraper on this page (the data is kept with its history). email (extract: "code" | "link" | a regex, name, subject?, to?): wait for an email in the test inbox (automation_inbox) to the address typed earlier in the flow and read a one-time code or a sign-up link from it (a link is opened unless open: false). Any action can work inside an iframe (frame) and answer a browser dialog it opens (dialog). Values may contain {{var:name}}. switch_user (actor, url?): go on as another user (a role, or "main" for the user the recording started as); the steps after it run as that user, and on replay each user has a browser of their own, signed in at the same time (e.g. a buyer asks for a quote, an admin approves it, the buyer sees it approved). download (on click, press or goto: true, or checks { contains: [texts], notContains, rows: { min, max }, columns: [names], name: "invoice-*.pdf", type: "pdf"|"csv"|"xlsx"|..., extract: { name, pattern } }): the action downloads a file (PDF, CSV, Excel, Word, JSON, text); it is saved, read, and checked on every replay. The result shows what the file says, to choose the checks. Two users at once: together: true on a step makes it start at the same moment as the step before it on replay; assert_users (value, count | min | max, users?) checks how many users see a text (e.g. exactly 1 of 2 buyers sees "Booked"); checked on replay only. Two-step sign-in with an authenticator app: fill the code field with value "{{totp:role.totp}}" (the current user\'s authenticator key, saved in Envs & roles) or "{{totp:<secret name>}}": the code of that moment is typed, and made again on every replay.',
     parameters: {
       type: 'object',
       properties: {
@@ -107,6 +109,11 @@ export const TOOL_DEFS = [
         dialog: { description: 'A browser dialog (alert/confirm/prompt) this action opens: "accept" (default when given), "dismiss", or { accept, text } for a prompt' },
         timeoutMs: { type: 'number', description: 'How long to wait for the element (default 10000)' },
         actor: { type: 'string', description: 'switch_user only: the role to act as next ("main": the first user)' },
+        together: { type: 'boolean', description: 'On replay this step starts at the same moment as the step before it, each user in their own browser (two users at once: record a step as one user, switch_user, record the same step as the other with together: true, then assert_users). While recording it runs after it.' },
+        count: { type: 'number', description: 'assert_users: exactly this many users see the text (default 1)' },
+        min: { type: 'number', description: 'assert_users: at least this many' },
+        max: { type: 'number', description: 'assert_users: at most this many' },
+        users: { type: 'array', items: { type: 'string' }, description: 'assert_users: which users to look at (roles, "main"); default all users of the flow' },
         download: { description: 'click / press / goto: the action downloads a file. true, or the checks to make on it: { contains, notContains, rows, columns, name, type, sheet, minBytes, extract: { name, pattern }, timeoutSec }. Texts may use {{var:x}} and {{node:id}} (a value typed earlier in this run).' },
       },
       required: ['action'],
@@ -379,6 +386,8 @@ export const TOOL_DEFS = [
   ...OPS_TOOL_DEFS,
   ...EXTRA_TOOL_DEFS,
   ...QUALITY_TOOL_DEFS,
+  ...RACE_TOOL_DEFS,
+  ...SERVER_TOOL_DEFS,
   ...SCRAPE_TOOL_DEFS,
 ];
 
@@ -459,6 +468,17 @@ for (const t of TOOL_DEFS) {
 export async function runTool(name, params = {}, context = {}) {
   const cwd = params.workspace ? path.resolve(String(params.workspace).replace(/^~(?=\/|$)/, process.env.HOME || '~')) : context.cwd || process.cwd();
   if (params.workspace) context = { ...context, cwd };
+  // heavy runs on the server (0.12.0, src/remote/remote.mjs)
+  const srv = serverFor(cwd, name, params);
+  if (srv?.missing) return { ok: false, text: 'No server set for runs: automation_server { action: "set", host: "user@server" } first (or run it here).' };
+  if (srv) return runOnServer(srv, cwd, name, params, context);
+  if (params.where === 'here' || params.where === 'server') params = Object.fromEntries(Object.entries(params).filter(([k]) => k !== 'where'));
+  if (RACE_TOOL_NAMES.has(name)) {
+    return runRaceTool(name, params, cwd, { resolveFlowPath, onProgress: context.onProgress, runTool: (n, p) => runTool(n, p, context) });
+  }
+  if (SERVER_TOOL_NAMES.has(name)) {
+    return runServerTool(name, params, cwd);
+  }
   if (MORE_TOOL_NAMES.has(name)) {
     return runMoreTool(name, params, cwd, { resolveFlowPath, runTool: (n, p) => runTool(n, p, context) });
   }
@@ -831,7 +851,7 @@ export async function runTool(name, params = {}, context = {}) {
         }
         return {
           ok: res.ok,
-          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${hookNotes.length ? `\nTest data: ${hookNotes.join(' · ')}` : ''}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}${res.actors?.length ? `\nOther users: ${res.actors.join(', ')} (each in a browser of their own)` : ''}${(res.downloads || []).map((d) => `\nDownloaded ${d.name} (${d.type}${d.pages ? `, ${d.pages} page(s)` : ''}${d.rows != null ? `, ${d.rows} row(s)` : ''}) → ${d.file}${d.checks.length ? `: ${d.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.detail}`).join('; ')}` : ''}`).join('')}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
+          text: `Test Run ${res.ok ? 'PASSED' : 'FAILED'}${rc.label ? ` (${rc.label})` : ''}: ${res.summary}${hookNotes.length ? `\nTest data: ${hookNotes.join(' · ')}` : ''}${res.report ? `\nReport: ${res.report}` : ''}${alertLine ? `\n${alertLine}` : ''}${signIn ? `\nSigned in as ${rc.role}: ${signIn.how === 'saved' ? 'saved sign-in' : signIn.how}${res.signedInAgain ? ' (signed in again: the saved one had expired)' : ''}.` : ''}${healText(res) ? `\n${healText(res)}` : ''}${checksText(res) ? `\n${checksText(res)}` : ''}${res.actors?.length ? `\nOther users: ${res.actors.join(', ')} (each in a browser of their own)` : ''}${(res.together || []).map((g) => `\nAt the same moment: ${g.users.join(' and ')} (${g.spreadMs} ms apart)${g.serverErrors?.length ? `; server error: ${g.serverErrors.slice(0, 3).map((e) => `${e.user} got ${e.status} on ${e.method} ${String(e.url).replace(/^https?:\/\/[^/]+/, '')}`).join(', ')}` : ''}`).join('')}${(res.downloads || []).map((d) => `\nDownloaded ${d.name} (${d.type}${d.pages ? `, ${d.pages} page(s)` : ''}${d.rows != null ? `, ${d.rows} row(s)` : ''}) → ${d.file}${d.checks.length ? `: ${d.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.detail}`).join('; ')}` : ''}`).join('')}\n\nStep breakdown:\n${stepSummary}${dataLine(res) ? `\n\nData used (${res.replayRun ? `same as ${res.replayRun}` : res.dataMode}): ${dataLine(res)}` : ''}${(res.results.find((x) => x.status === 'failed')?.pageMessages || []).length ? `\nPage said: ${res.results.find((x) => x.status === 'failed').pageMessages.map((m) => `"${m}"`).join(', ')}` : ''}${issueText(res) ? `\n${issueText(res)}` : ''}`,
           data: res,
         };
       } finally {

@@ -138,10 +138,12 @@ async function launchPersistentChrome(executablePath, port = 9222, headless = fa
 export async function getBrowserSession(options = {}) {
   const {
     url,
-    headless = process.env.HEADLESS === 'true',
     forceNewPage = false,
     persistent = true,
   } = options;
+  // HEADLESS=true, or no screen at all (a server, CI): the browser has no window
+  const noScreen = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+  const headless = process.env.HEADLESS === 'true' || noScreen ? true : options.headless ?? false;
 
   // 1. Try Opscode internal browser. It is used even when it runs headless: the app shows it in
   //    the Browser tab and forwards the user's clicks and typing to it, and it has the user's logins.

@@ -94,6 +94,7 @@ export function runSection(cwd, run, ctx, { pictures = 'all', open = true } = {}
     const d = data.get(r.nodeId);
     const sub = [];
     if (r.actor) sub.push(`<span class="tag">as ${esc(r.actor)}</span>`);
+    if (r.together) sub.push(`<span class="tag">same moment${r.together.startMs != null ? ` +${esc(r.together.startMs)} ms` : ''}</span>`);
     if (d) sub.push(`typed “${esc(d.value)}” <span class="tag">${esc(d.source)}</span>`);
     if (r.value != null && r.value !== '') sub.push(`read “${esc(String(r.value).slice(0, 80))}”`);
     if (r.outcome !== undefined && r.action === 'decision') sub.push(`went the ${r.outcome ? 'yes' : 'no'} way`);

@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { TOTP_TS } from '../data/totp.mjs';
+import { usersExpectText } from './together.mjs';
 
 /** A value for the spec: {{secret:x}} / {{input:x}} become environment variables. */
 function valueCode(v) {
   const s = String(v ?? '');
+  // {{totp:x}}: the authenticator code, made from the key in TOTP_<X>
+  const t = /^\{\{totp:([^}]+)\}\}$/.exec(s);
+  if (t) return `totp(process.env.TOTP_${t[1].toUpperCase().replace(/[^A-Z0-9]+/g, '_')} ?? '')`;
   const m = /^\{\{(secret|input):([^}]+)\}\}$/.exec(s);
   if (m) {
     const env = m[2].toUpperCase().replace(/[^A-Z0-9]+/g, '_');
@@ -203,6 +208,16 @@ function compileOne(step, act, desc, locatorCode, index, options) {
       const text = JSON.stringify(String(step.value || ''));
       return `${desc}\n    await expect(page.getByText(${options.fresh?.size ? `T(${text})` : text}).first()).toBeVisible();`;
     }
+    case 'assert_users': {
+      // how many users see a text (the first user's page and the others' pages)
+      const text = JSON.stringify(String(step.value || ''));
+      const names = Array.isArray(step.users) && step.users.length ? step.users : null;
+      const list = names ? `[${names.map((n) => (n === 'main' ? 'page' : `pages[${JSON.stringify(n)}]`)).join(', ')}]` : `[page${options.others?.length ? ', ...Object.values(pages)' : ''}]`;
+      const n = 'seen.filter(Boolean).length';
+      const has = (k) => step[k] != null && step[k] !== '';
+      const expects = has('count') || (!has('min') && !has('max')) ? [`expect(${n}).toBe(${has('count') ? Number(step.count) : 1});`] : [has('min') ? `expect(${n}).toBeGreaterThanOrEqual(${Number(step.min)});` : '', has('max') ? `expect(${n}).toBeLessThanOrEqual(${Number(step.max)});` : ''].filter(Boolean);
+      return `${desc}\n    { // ${usersExpectText(step)} of the users see it\n      const seen = await Promise.all(${list}.filter(Boolean).map((p) => p.getByText(${text}).first().isVisible()));\n      ${expects.join('\n      ')}\n    }`;
+    }
     case 'assert_url': {
       return `${desc}\n    await expect(page).toHaveURL(new RegExp(${JSON.stringify(String(step.value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))}));`;
     }
@@ -236,12 +251,38 @@ export function compileFlowToSpec(flowInput, options = {}) {
   }
   // other users of the flow (0.11.0): their steps run on their own page, in a context of their own
   const others = [...new Set(steps.map((s) => s.actor).filter((a) => a && a !== 'main' && a !== flow.role))];
-  const stepCodes = steps.map((s, i) => {
-    let code = compileStepToCode(s, i, { ...options, fresh, nextDialog: steps[i + 1]?.action === 'dialog' ? steps[i + 1] : null });
+  const rawCode = (s0, i) => {
+    // {{totp:role.x}}: the key of the user doing the step (TOTP_<ROLE>_X)
+    const who = s0.actor && s0.actor !== 'main' ? s0.actor : flow.role;
+    const s = who && /\{\{totp:role\./.test(String(s0.value ?? '')) ? { ...s0, value: String(s0.value).replace(/\{\{totp:role\./g, `{{totp:${who}.`) } : s0;
+    let code = compileStepToCode(s, i, { ...options, fresh, others, nextDialog: steps[i + 1]?.action === 'dialog' ? steps[i + 1] : null });
     if (s.download) code = `// downloads a file${s.download.name ? ` (${s.download.name})` : ''}; Automation Studio checks what it says${[].concat(s.download.contains || []).length ? `: ${[].concat(s.download.contains).map((x) => JSON.stringify(x)).join(', ')}` : ''}\n    ${code}`;
-    if (s.actor && others.includes(s.actor)) code = `{ // as ${s.actor}\n      const page = await userPage(${JSON.stringify(s.actor)});\n      ${code.split('\n').join('\n  ')}\n    }`;
     return code;
-  }).join('\n\n    ');
+  };
+  const indent = (code, n) => code.split('\n').join('\n' + ' '.repeat(n));
+  const codes = [];
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    // steps at the same moment (0.12.0): each user's part in parallel
+    if (steps[i + 1]?.together && !s.together) {
+      let j = i + 1;
+      while (steps[j]?.together) j++;
+      const group = steps.slice(i, j).map((x, k) => ({ x, k: i + k }));
+      const lanes = [...new Set(group.map((g) => (g.x.actor && others.includes(g.x.actor) ? g.x.actor : '')))];
+      const laneCode = lanes.map((who) => {
+        const body = group.filter((g) => (g.x.actor && others.includes(g.x.actor) ? g.x.actor : '') === who).map((g) => rawCode(g.x, g.k).split('\n').map((l) => l.replace(/^ {4}/, '')).join('\n')).join('\n\n');
+        return `(async () => { // ${who ? `as ${who}` : 'the first user'}\n${who ? `  const page = await userPage(${JSON.stringify(who)});\n` : ''}  ${indent(body, 2)}\n})()`;
+      });
+      codes.push(`// at the same moment: ${lanes.map((w) => w || 'the first user').join(' and ')}\n    await Promise.all([\n      ${laneCode.map((c) => indent(c, 6)).join(',\n      ')},\n    ]);`);
+      i = j - 1;
+      continue;
+    }
+    let code = rawCode(s, i);
+    if (s.actor && others.includes(s.actor)) code = `{ // as ${s.actor}\n      const page = await userPage(${JSON.stringify(s.actor)});\n      ${code.split('\n').join('\n  ')}\n    }`;
+    codes.push(code);
+  }
+  const stepCodes = codes.join('\n\n    ');
+  const usesTotp = steps.some((s) => /\{\{totp:/.test(String(s.value ?? '')));
   const usersBlock = others.length
     ? `
     // Other users of this flow (${others.join(', ')}) act in a browser context of their own. Give each
@@ -266,8 +307,8 @@ const T = (s: string) => Object.entries(DATA).reduce((a, [k, v]) => a.split(k).j
 `
     : '';
 
-  return `import { test, expect } from '@playwright/test';
-${dataBlock}
+  return `import { test, expect } from '@playwright/test';${usesTotp ? `\nimport { createHmac } from 'node:crypto';` : ''}
+${dataBlock}${usesTotp ? `\n// Authenticator-app codes: TOTP_<NAME> holds the key (base32, or the otpauth:// link of the QR code)\n${TOTP_TS}\n` : ''}
 /**
  * Auto-generated by Opscode Automation Studio
  * Flow: ${flowName}

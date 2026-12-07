@@ -163,10 +163,21 @@ export function defaultLabel(step) {
     case 'decision': return `If ${describeCondition(step.condition)}`;
     case 'assert_text': return `Expect text "${clip(String(step.value || ''))}"`;
     case 'assert_url': return `Expect URL ${clip(String(step.value || ''))}`;
+    case 'assert_users': return `${usersCountText(step)} "${clip(String(step.value || ''), 22)}"`;
     case 'assert':
     case 'assert_visible': return t ? `Expect "${clip(t)}" visible` : 'Expect visible';
     default: return step.description ? clip(step.description, 40) : a;
   }
+}
+
+/** "Exactly 1 user sees", "At least 2 users see", "No user sees" (an assert_users step). */
+export function usersCountText(step) {
+  const n = (x) => (Number(x) === 1 ? '1 user sees' : `${x} users see`);
+  if (step.count != null) return Number(step.count) === 0 ? 'No user sees' : `Exactly ${n(step.count)}`;
+  if (step.min != null && step.max != null) return `${step.min} to ${step.max} users see`;
+  if (step.min != null) return `At least ${n(step.min)}`;
+  if (step.max != null) return Number(step.max) === 0 ? 'No user sees' : `At most ${n(step.max)}`;
+  return 'Exactly 1 user sees';
 }
 
 export function describeCondition(c) {
@@ -217,7 +228,7 @@ export function extractSecrets(flow, flowId) {
   const secrets = {};
   for (const s of flow.steps || []) {
     if (!s.sensitive || s.value == null) continue;
-    if (/^\{\{(secret|input):[^}]+\}\}$/.test(String(s.value))) continue;
+    if (/^\{\{(secret|input|totp):[^}]+\}\}$/.test(String(s.value))) continue;
     const base = String(s.fieldName || s.selectorSet?.domContext?.label || 'password').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'password';
     let name = `${flowId}.${base}`;
     let n = 2;

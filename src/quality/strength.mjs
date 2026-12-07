@@ -12,7 +12,7 @@ import path from 'node:path';
 import { ensureFlowGraph, getNode, outgoing, samePage } from '../flow/graph.mjs';
 import { requestPattern } from '../recorder/recorder.mjs';
 
-export const CHECK_ACTIONS = new Set(['assert_text', 'assert_url', 'assert_visible', 'assert']);
+export const CHECK_ACTIONS = new Set(['assert_text', 'assert_url', 'assert_visible', 'assert', 'assert_users']);
 const ACTIONS = new Set(['click', 'press', 'select', 'check', 'uncheck', 'fill', 'goto', 'navigate', 'upload', 'drag', 'dialog', 'hover']);
 const SAVEISH = /\b(save|submit|create|add|pay|place|send|delete|remove|update|confirm|book|register|sign ?up|approve|reject|apply|check ?out|publish|post|invite|import|upload|transfer|order|request|cancel order)\b/i;
 const GENERIC_TEXT = /^(home|dashboard|menu|search|log ?out|sign ?out|sign ?in|log ?in|cart|settings|profile|help|back|next|ok|close|cancel|welcome|loading|account|orders|products)$/i;

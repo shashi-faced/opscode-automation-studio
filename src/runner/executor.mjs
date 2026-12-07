@@ -21,7 +21,9 @@ import { requestPattern } from '../recorder/recorder.mjs';
 import { writeRunReport } from '../report/report.mjs';
 import { createSecurityChecker } from '../security/security.mjs';
 import { startRecording } from './recording.mjs';
-import { createActorPool, actorOf } from './actors.mjs';
+import { createActorPool, actorOf, flowActors } from './actors.mjs';
+import { fillTotp, totpNames } from '../data/totp.mjs';
+import { togetherGroup, TOGETHER_ACTIONS, usersExpectText, usersCountOk } from './together.mjs';
 import { readFileContent, checkFile, contentPreview, notableLines } from '../files/read.mjs';
 
 /**
@@ -257,7 +259,10 @@ export async function runFlow(session, flowInput, options = {}) {
   const flowStartTime = Date.now();
 
   // Walk the flow graph from its entry (or options.fromNode), following decisions.
-  const secrets = roleSecrets({ ...readSecrets(cwd), ...readEnvSecrets(cwd, options.envName), ...(options.secrets || {}) }, options.role);
+  const allSecrets = { ...readSecrets(cwd), ...readEnvSecrets(cwd, options.envName), ...(options.secrets || {}) };
+  const secrets = roleSecrets(allSecrets, options.role);
+  // another user's steps: role.x is that user's own secret (<role>.x)
+  const secretsOf = (who) => (who ? roleSecrets(allSecrets, who) : secrets);
   const inputs = options.inputs || {};
   // Form data for this run: new values from each field's data rule ("fresh", the default), the
   // recorded values ("recorded"), or the values of an earlier run (replayRun).
@@ -327,9 +332,10 @@ export async function runFlow(session, flowInput, options = {}) {
     return used ? used.value : plan.values[id]?.value ?? getNode(flow, id)?.value;
   };
   /** What the page shows: its text lines, a loading sign, a blank page. */
-  const pageState = async () => {
+  const pageState = async () => pageStateOf(page);
+  const pageStateOf = async (pg) => {
     try {
-      return await page.evaluate(() => {
+      return await pg.evaluate(() => {
         const vis = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
         const text = document.body ? document.body.innerText || '' : '';
         const busyEl = [...document.querySelectorAll('[aria-busy="true"], [role=progressbar], .spinner, .loading, .loader, [class*="spinner" i], [class*="skeleton" i]')].some(vis);
@@ -377,6 +383,180 @@ export async function runFlow(session, flowInput, options = {}) {
     } catch {}
     faultReactions.push({ stepIndex, nodeId: rawStep.id, label: rawStep.label || rawStep.description || rawStep.id, kind: hit.kind, method: hit.method, pattern: hit.pattern, messages, busy, blank: st.textLen < 5, pageErrors: pageErrors.slice(hit.errorsAt), url: now, wentOn, shot });
   };
+  /** The page and recorder of a user of the flow (null: the flow's own); others are opened once. */
+  const openUser = async (who) => {
+    if (!who) return { page: mainPage, recorder: mainRecorder, first: false, error: null };
+    let a = actorState.get(who);
+    let first = false;
+    if (!a) {
+      try {
+        const s = await actorPool.get(who);
+        const rec = new FlightRecorder(s.page, { maskCredentials: options.maskCredentials !== false });
+        rec.start();
+        recorders.push(rec);
+        s.page.on('dialog', onDialog);
+        security.attach(s.page);
+        a = { session: s, recorder: rec };
+        actorState.set(who, a);
+        first = true;
+      } catch (e) {
+        return { page: mainPage, recorder: mainRecorder, first: false, error: e };
+      }
+    }
+    return { page: a.session.page, recorder: a.recorder, first, error: null };
+  };
+  const userName = (who) => who || mainRole || 'first user';
+  // steps done at the same moment by several users (0.12.0, src/runner/together.mjs)
+  const togetherRuns = [];
+  /**
+   * Run a group of steps at the same moment: each user's steps in their own browser, all users
+   * at once. The first action of every user waits until all of them are ready (element found),
+   * then they all go: their clicks reach the server within a few milliseconds of each other.
+   */
+  const runTogether = async (group) => {
+    const entries = group.map((node, i) => {
+      const who = actorPool ? actorOf(node, mainRole) : null;
+      const planned = stepForRun(node, plan);
+      const st = { ...planned, value: resolveValue(planned.value, { inputs, secrets: secretsOf(who), vars }), random: plan.rng.next };
+      if (st.url) st.url = resolveValue(st.url, { inputs, secrets: secretsOf(who), vars });
+      return { node, step: st, who, stepIndex: idx + 1 + i, act: String(node.action || '').toLowerCase(), status: 'skipped' };
+    });
+    idx += group.length - 1;
+    for (const e of entries) pathTaken.push(e.node.id);
+    const lanes = [];
+    for (const who of [...new Set(entries.map((e) => e.who))]) {
+      const u = await openUser(who);
+      lanes.push({ who, ...u, entries: entries.filter((e) => e.who === who) });
+    }
+    const timeout = baseTimeout;
+    const locate = async (page, e) => {
+      const scope = e.step.frame ? await scopeFor(page, e.step.frame) : page;
+      const res = await resolver.resolve(scope, e.step.selectorSet, e.step.description || e.node.label || '', e.step, resolveOpts(e.node.id));
+      if (e.act !== 'upload') await res.locator.waitFor({ state: 'visible', timeout });
+      return res;
+    };
+    const doStep = async (lane, e, prepared) => {
+      const page = lane.page;
+      if (totpNames(e.step.value).length) e.step.value = await fillTotp(e.step.value, secretsOf(e.who));
+      switch (e.act) {
+        case 'goto':
+        case 'navigate': {
+          let url = e.step.url || e.step.value;
+          if (!/^https?:\/\//i.test(url) && !String(url).startsWith('file://')) url = `https://${url}`;
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          return;
+        }
+        case 'wait': await page.waitForTimeout(Math.min(60000, Number(e.step.ms || e.step.value) || 1000)); return;
+        case 'assert_text':
+          await page.getByText(String(e.step.value || '')).first().waitFor({ state: 'visible', timeout }).catch(() => { throw new Error(`Assertion failed: text "${e.step.value}" is not visible`); });
+          return;
+        default: {
+          const res = prepared || (await locate(page, e));
+          e.layerUsed = res.layerUsed;
+          await executeLocatorAction(res.locator, e.act, e.step);
+        }
+      }
+    };
+    // ready: every user on their page, the first element of each found
+    const t0 = Date.now();
+    for (const lane of lanes) {
+      const first = lane.entries[0];
+      try {
+        if (lane.error) throw lane.error;
+        const bad = lane.entries.find((e) => !TOGETHER_ACTIONS.has(e.act) || e.node.download);
+        if (bad) throw new Error(`"${bad.node.label || bad.act}" cannot be done at the same time as other steps (${bad.node.download ? 'a download' : bad.act}): only page visits, clicks, typing, choosing, keys, waits and text checks can`);
+        if (lane.first && !['goto', 'navigate'].includes(first.act) && first.node.page?.url) {
+          await lane.page.goto(resolveValue(first.node.page.url, { inputs, secrets: secretsOf(lane.who), vars }), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+        }
+        if (!['goto', 'navigate', 'wait', 'assert_text'].includes(first.act)) lane.prepared = await locate(lane.page, first);
+        if (options.probe) lane.before = (await pageStateOf(lane.page)).lines;
+      } catch (err) {
+        lane.failed = err;
+      }
+    }
+    // go: all users at once
+    const go = Date.now();
+    await Promise.all(lanes.map(async (lane) => {
+      if (lane.failed) {
+        const e = lane.entries[0];
+        e.status = 'failed';
+        e.error = String(lane.failed.message || lane.failed);
+        return;
+      }
+      for (let k = 0; k < lane.entries.length; k++) {
+        const e = lane.entries[k];
+        lane.recorder.setStep(e.stepIndex, { action: e.act, description: e.step.description });
+        e.startedAt = Date.now();
+        try {
+          await doStep(lane, e, k === 0 ? lane.prepared : null);
+          e.status = 'passed';
+        } catch (err) {
+          e.status = 'failed';
+          e.error = String(err.message || err).split('\n')[0];
+        }
+        e.durationMs = Date.now() - e.startedAt;
+        if (e.status === 'failed') break;
+      }
+    }));
+    // let every user's page show what the server answered
+    await Promise.all(lanes.map(async (lane) => {
+      if (lane.failed) return;
+      await lane.page.waitForTimeout(400).catch(() => {});
+      await lane.page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+    }));
+    const starts = lanes.map((l) => l.entries[0].startedAt).filter(Boolean);
+    const spreadMs = starts.length > 1 ? Math.max(...starts) - Math.min(...starts) : 0;
+    const record = { group: togetherRuns.length + 1, nodes: entries.map((e) => e.node.id), users: lanes.map((l) => userName(l.who)), spreadMs, serverErrors: [] };
+    for (const lane of lanes) {
+      let shot;
+      if (options.stepShots !== false) {
+        try {
+          const last = lane.entries[lane.entries.length - 1];
+          const f = path.join(stepsDir, `step-${last.stepIndex}.jpg`);
+          await lane.page.screenshot({ path: f, type: 'jpeg', quality: 55, timeout: 5000 });
+          shot = path.relative(runDir, f);
+        } catch {}
+      }
+      const after = options.probe && !lane.failed ? (await pageStateOf(lane.page)).lines : null;
+      for (const e of lane.entries) {
+        const tel = lane.recorder.getStepTelemetry(e.stepIndex);
+        const errs = (tel.networkCalls || []).filter((c) => c.status >= 500).map((c) => ({ user: userName(lane.who), method: c.method, url: c.url, status: c.status }));
+        record.serverErrors.push(...errs);
+        if (e.status === 'passed') passedCount++;
+        else if (e.status === 'failed') failedCount++;
+        const out = {
+          stepIndex: e.stepIndex,
+          nodeId: e.node.id,
+          label: e.node.label,
+          action: e.act,
+          description: e.step.description,
+          status: e.status,
+          durationMs: e.durationMs || 0,
+          layerUsed: e.layerUsed || '',
+          actor: e.who || undefined,
+          together: { group: record.group, startMs: e.startedAt ? e.startedAt - go : undefined, spreadMs },
+          error: e.status === 'failed' ? e.error : e.status === 'skipped' ? 'Not done: an earlier step of this user failed' : undefined,
+          pageUrl: e.status !== 'passed' ? lane.page.url() : undefined,
+          shot: e === lane.entries[lane.entries.length - 1] ? shot : undefined,
+          networkCalls: tel.networkCalls,
+          consoleErrors: tel.consoleErrors,
+        };
+        results.push(out);
+        try { fs.writeFileSync(path.join(stepsDir, `step-${e.stepIndex}-${e.act}.json`), JSON.stringify(out, null, 2), 'utf8'); } catch {}
+        if (after && e.status === 'passed') probe.push({ nodeId: e.node.id, stepIndex: e.stepIndex, action: e.act, actor: e.who || undefined, user: userName(e.who), together: record.group, before: lane.before || [], after });
+        if ((e.act === 'fill' || e.act === 'select') && e.status !== 'skipped') {
+          const own = plan.values[e.node.id];
+          const isSecret = e.node.sensitive || /\{\{(secret|totp):/.test(String(e.node.value || ''));
+          dataUsed.push({ nodeId: e.node.id, field: e.node.fieldName || e.node.label || e.node.id, value: isSecret ? '••••' : e.step.value, source: isSecret ? 'secret' : own ? own.source : 'recorded', at: e.stepIndex - 1 });
+        }
+        options.onProgress?.({ step: e.stepIndex, total: steps.length, status: e.status === 'passed' ? 'passed' : 'failed', description: e.step.description, error: e.error });
+      }
+    }
+    record.ok = entries.every((e) => e.status === 'passed');
+    record.ms = Date.now() - t0;
+    togetherRuns.push(record);
+    return record;
+  };
   const pathTaken = [];
   let currentId = options.fromNode || flow.entry;
   let idx = -1;
@@ -389,6 +569,16 @@ export async function runFlow(session, flowInput, options = {}) {
     }
     const rawStep = getNode(flow, currentId);
     if (!rawStep) break;
+    // this step and the ones after it marked "together": all at the same moment
+    const group = togetherGroup(flow, rawStep);
+    if (group.length > 1) {
+      const g = await runTogether(group);
+      if (!g.ok && !options.continueOnError) break;
+      const last = group[group.length - 1];
+      if (options.untilNode && group.some((n) => n.id === options.untilNode)) break;
+      currentId = nextNodeId(flow, last.id, undefined);
+      continue;
+    }
     pathTaken.push(rawStep.id);
     const planned = stepForRun(rawStep, plan);
     const step = { ...planned, value: resolveValue(planned.value, { inputs, secrets, vars }), random: plan.rng.next };
@@ -399,7 +589,7 @@ export async function runFlow(session, flowInput, options = {}) {
       if (act !== 'fill' && act !== 'select') return;
       if (dataUsed.some((d) => d.nodeId === rawStep.id && d.at === idx)) return;
       const own = plan.values[rawStep.id];
-      const isSecret = rawStep.sensitive || /\{\{secret:/.test(String(rawStep.value || ''));
+      const isSecret = rawStep.sensitive || /\{\{(secret|totp):/.test(String(rawStep.value || ''));
       const fromInput = /\{\{input:/.test(String(rawStep.value || ''));
       dataUsed.push({
         nodeId: rawStep.id,
@@ -418,31 +608,11 @@ export async function runFlow(session, flowInput, options = {}) {
 
     // the user this step runs as: the flow's own (main page) or another one (their own context)
     const who = actorPool ? actorOf(rawStep, mainRole) : null;
-    let actorFail = null;
-    let actorFirst = false;
-    if (who) {
-      let a = actorState.get(who);
-      if (!a) {
-        try {
-          const s = await actorPool.get(who);
-          const rec = new FlightRecorder(s.page, { maskCredentials: options.maskCredentials !== false });
-          rec.start();
-          recorders.push(rec);
-          s.page.on('dialog', onDialog);
-          security.attach(s.page);
-          a = { session: s, recorder: rec };
-          actorState.set(who, a);
-          actorFirst = true;
-        } catch (e) {
-          actorFail = e;
-        }
-      }
-      page = a ? a.session.page : mainPage;
-      recorder = a ? a.recorder : mainRecorder;
-    } else {
-      page = mainPage;
-      recorder = mainRecorder;
-    }
+    const u = await openUser(who);
+    const actorFail = u.error;
+    const actorFirst = u.first;
+    page = u.page;
+    recorder = u.recorder;
     const useFaults = faults.length > 0 && page === mainPage && !sabotage;
     recorder.setStep(stepIndex, { action: act, description: step.description });
     // per-step fixes for flaky steps: a longer wait for the element, waiting for the page first
@@ -469,6 +639,8 @@ export async function runFlow(session, flowInput, options = {}) {
 
     try {
       if (actorFail) throw actorFail;
+      // {{totp:name}}: the authenticator code of this moment (a fresh one when it is about to run out)
+      if (totpNames(step.value).length) step.value = await fillTotp(step.value, secretsOf(who));
       // another user's first step that is not a page visit: open the page it was recorded on
       if (actorFirst && act !== 'goto' && act !== 'navigate' && rawStep.page?.url && page) {
         await page.goto(resolveValue(rawStep.page.url, { inputs, secrets, vars }), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
@@ -521,6 +693,34 @@ export async function runFlow(session, flowInput, options = {}) {
             await page.getByText(String(step.value || '')).first().waitFor({ state: 'visible', timeout: stepTimeout })
               .catch(() => { throw new Error(`Assertion failed: text "${step.value}" is not visible`); });
           }
+          break;
+        }
+
+        case 'assert_users': {
+          // how many users of the flow see a text (after steps done at the same moment)
+          const names = Array.isArray(step.users) && step.users.length ? step.users.map(String) : ['main', ...flowActors(flow).others];
+          const text = String(step.value || '');
+          const pageOfUser = (n) => (n === 'main' || n === mainRole ? mainPage : actorState.get(n)?.session.page || null);
+          const seeing = async () => {
+            const out = [];
+            for (const n of names) {
+              const p = pageOfUser(n);
+              if (p && (await p.getByText(text).first().isVisible().catch(() => false))) out.push(n === 'main' ? userName(null) : n);
+            }
+            return out;
+          };
+          // the same answer twice in a row (pages may still be changing)
+          const end = Date.now() + stepTimeout;
+          let saw = await seeing();
+          let streak = usersCountOk(step, saw.length) ? 1 : 0;
+          while (streak < 2 && Date.now() < end) {
+            await new Promise((r) => setTimeout(r, 400));
+            saw = await seeing();
+            streak = usersCountOk(step, saw.length) ? streak + 1 : 0;
+          }
+          if (!streak) throw new Error(`${saw.length} of ${names.length} users see "${text}"${saw.length ? ` (${saw.join(', ')})` : ''}; expected ${usersExpectText(step)}`);
+          layerUsed = `USERS:${saw.length}/${names.length}`;
+          step.value = saw.length ? saw.join(', ') : 'nobody';
           break;
         }
 
@@ -888,7 +1088,7 @@ export async function runFlow(session, flowInput, options = {}) {
         healingDetails: healingDetails || undefined,
         visual: checkInfo.visual,
         slow: checkInfo.slow,
-        value: act === 'extract' || act === 'email' || rawStep.download ? step.value : undefined,
+        value: act === 'extract' || act === 'email' || act === 'assert_users' || rawStep.download ? step.value : undefined,
         actor: who || undefined,
         shot,
         retries: retryState.n || undefined,
@@ -1114,6 +1314,7 @@ export async function runFlow(session, flowInput, options = {}) {
     role: options.role || undefined,
     actors: actorState.size ? [...actorState.keys()] : undefined,
     downloads: downloads.length ? downloads : undefined,
+    together: togetherRuns.length ? togetherRuns : undefined,
     probe: options.probe ? probe : undefined,
     unexpectedDialogs: unexpectedDialogs.length ? unexpectedDialogs : undefined,
     faults: faults.length ? faults : undefined,

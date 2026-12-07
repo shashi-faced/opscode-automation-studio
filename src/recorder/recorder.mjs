@@ -19,8 +19,9 @@ import { compileFlowToSpec } from '../runner/compiler.mjs';
 import { getBrowserSession } from '../cdp/session.mjs';
 import { loadProject, saveProject } from '../graph/project.mjs';
 import { FlowBuilder, ensureFlowGraph, extractSecrets, summarizeFlowGraph, getNode, outgoing } from '../flow/graph.mjs';
+import { recognizeTotp } from '../data/totp.mjs';
 import { applyDataRules } from '../data/generate.mjs';
-import { mergeSecrets } from '../flow/secrets.mjs';
+import { mergeSecrets, readSecrets } from '../flow/secrets.mjs';
 import { cutAfter } from '../flow/edit.mjs';
 import { describeExchange } from '../api/apiTests.mjs';
 import { namePattern } from '../files/read.mjs';
@@ -1173,6 +1174,8 @@ export function saveRecordedFlow(meta, flowGraph, options = {}) {
     }
   }
   fillResults(flow, endUrl);
+  // a code typed from the authenticator app: made from the saved key on every replay
+  try { recognizeTotp(flow, readSecrets(cwd), meta.branchOf?.flowFile ? readJson(meta.branchOf.flowFile)?.role || null : meta.role || null); } catch {}
   applyDataRules(flow);
   ensureAutomationIgnore(cwd);
 
