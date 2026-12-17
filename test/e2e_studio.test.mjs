@@ -1,4 +1,4 @@
-// End to end for 0.5.0: environments, self-healing steps (suggest, accept, reject), editing flow
+// End to end for 0.5.0: environments, self-healing steps (suggest, accept, reject, auto by default), editing flow
 // steps and recording again from a node, and user roles with an access check, in a real headless
 // Chrome against the fixture site.
 import test from 'node:test';
@@ -45,7 +45,7 @@ test('E2E 0.5.0: environments, self-healing, flow editing, roles', { skip: !CHRO
       site.ui.redesign = true;
       const strict = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer', healing: 'off' });
       assert.equal(strict.ok, false, 'with healing off the changed form fails');
-      const run = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer' });
+      const run = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer', healing: 'suggest' });
       assert.equal(run.ok, true, run.text);
       const heals = run.data.heals || [];
       assert.ok(heals.length >= 4, JSON.stringify(heals));
@@ -69,13 +69,26 @@ test('E2E 0.5.0: environments, self-healing, flow editing, roles', { skip: !CHRO
       assert.equal(run.data.heals, undefined);
     });
 
+    await t.test('the default (auto) writes each fix into the flow: the next strict run passes', async () => {
+      const file = path.join(ws, 'automation', 'features', 'customers', 'register-customer', 'flow.json');
+      const before = fs.readFileSync(file, 'utf8');
+      site.ui.redesign = false; // the old form again: the steps now point at the redesigned one
+      const run = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer' });
+      assert.equal(run.ok, true, run.text);
+      assert.ok((run.data.heals || []).length >= 4, JSON.stringify(run.data.heals));
+      assert.ok(run.data.heals.every((h) => h.applied === true), 'every fix written into the flow');
+      const strict = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer', healing: 'off' });
+      assert.equal(strict.ok, true, strict.text);
+      fs.writeFileSync(file, before); // back to the redesigned targets for the next test
+    });
+
     await t.test('a rejected match is not used again: the step fails instead', async () => {
       site.ui.redesign = false;
-      const run = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer' });
+      const run = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer', healing: 'suggest' });
       assert.equal(run.ok, true, run.text);
       const company = run.data.heals.find((x) => /Company/.test(x.label));
       assert.equal((await tool(env, ws, 'automation_heal_apply', { ids: [company.id], action: 'reject' })).ok, true);
-      const again = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer' });
+      const again = await tool(env, ws, 'automation_flow_run', { flow: 'Register customer', healing: 'suggest' });
       assert.equal(again.ok, false);
       const failed = again.data.results.find((r) => r.status === 'failed');
       assert.equal(failed.nodeId, company.nodeId);

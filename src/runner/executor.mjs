@@ -199,9 +199,9 @@ export async function runFlow(session, flowInput, options = {}) {
   flow = ensureFlowGraph(JSON.parse(JSON.stringify(flow)));
   // Another environment: the recorded site's URLs move to its base URL (see src/env/environments.mjs)
   if (options.baseUrl) flow = rebaseFlow(flow, options.baseUrl);
-  // Self-healing: 'suggest' (default) heals lost elements for this run and keeps the new target as
-  // a suggestion; 'auto' also writes it into the flow; 'off' fails the step instead.
-  const healingMode = ['auto', 'off'].includes(options.healing) ? options.healing : 'suggest';
+  // Self-healing: 'auto' (default) heals lost elements and writes the new target into the flow;
+  // 'suggest' heals for this run and keeps the new target as a suggestion; 'off' fails the step.
+  const healingMode = ['suggest', 'off'].includes(options.healing) ? options.healing : 'auto';
   const heals = [];
   const scrapes = [];
 

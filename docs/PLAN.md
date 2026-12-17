@@ -261,7 +261,7 @@ sees.
    (old → new target, confidence, what matched) is kept per flow node in
    `automation/heals/heals.json`, counted up when seen again. Accept writes the new selectorSet into
    the node (old one in `selectorHistory`, spec recompiled); reject records the match as wrong:
-   the resolver skips it next time and the step fails. Modes: suggest (default) / auto / off.
+   the resolver skips it next time and the step fails. Modes: auto (default since 0.12.1; the app's Auto-heal setting) / suggest / off.
    The recorder now also saves `role` and `id` in `domContext`.
 2. **Edit flows** (`src/flow/edit.mjs`, `automation_flow_edit`): insert after/before (on a decision's
    yes/no branch), update (label, value, target, url, key, ...; a label made from the step follows
